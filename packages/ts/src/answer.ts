@@ -23,10 +23,11 @@ import {
 import type { RenderItem } from "./items.js";
 import { checkedMake, checkedPrototype } from "./rows.js";
 import { readRowSet, valueRefusal, writeParams, writeText16 } from "./serde.js";
-import { assert, type DispatchOrder } from "./types.js";
+import { invariant as assert, type DispatchOrder } from "./types.js";
 import { random_seed_size } from "./random.js";
 import type { Dispatch } from "./worker.js";
 import type { CapturedQuery } from "./prefetch_capture.js";
+import { limitError, unreadableError } from "./failure.js";
 
 const encoder = new TextEncoder();
 
@@ -56,9 +57,9 @@ export const route_body_max = 0xFFFF;
 export function routeBodyCheck(operation: string, bodyBytes: number, bodyMax: number): void {
   assert(bodyMax > 0 && bodyMax <= route_body_max, "the body limit fits its two-byte length");
   if (bodyBytes > bodyMax) {
-    throw new Error(
+    throw limitError(new Error(
       `[route] .${operation}: route returned data of ${bodyBytes} bytes of JSON; ` +
-      `the most is ${bodyMax} (raise it with body_max in .tigerweb, at most ${route_body_max})`);
+      `the most is ${bodyMax} (raise it with body_max in .tigerweb, at most ${route_body_max})`));
   }
 }
 
@@ -66,29 +67,59 @@ export function routeBodyCheck(operation: string, bodyBytes: number, bodyMax: nu
 /// length is one byte in the route result.
 export const prefetch_key_max = 0xFF;
 
+/// Why a statement is refused: the words, and whether it is a limit of
+/// the wire's (class `limit`, failure.ts) or a value SQL cannot be given
+/// (a throw).
+export interface StatementRefusal {
+  text: string;
+  limit: boolean;
+}
+
 /// What is wrong with a statement, for the server's limits, or null.
 /// `sql` is the statement as it is sent. A text or blob parameter is
 /// at most `cell_value_max` bytes, the one limit of a value, read or
 /// written (protocol.zig): what a write stores, a read returns. A value
 /// SQL cannot be given as it is (`valueRefusal`: undefined, NaN, an
 /// object) is refused by its place in the statement, `?2`, with the SQL.
-export function statementRefusal(sql: string, params: unknown[]): string | null {
+export function statementRefusal(sql: string, params: unknown[]): StatementRefusal | null {
   const bytes = Buffer.byteLength(sql, "utf8");
-  if (bytes === 0 || bytes > sql_max) return `the SQL is ${bytes} bytes; it is 1 to ${sql_max}`;
-  if (params.length > params_max) return `${params.length} parameters; the most is ${params_max}`;
+  if (bytes === 0 || bytes > sql_max) {
+    return { text: `the SQL is ${bytes} bytes; it is 1 to ${sql_max} (sql_max)`, limit: true };
+  }
+  if (params.length > params_max) {
+    return {
+      text: `${params.length} parameters; the most is ${params_max} (parameters_max)`,
+      limit: true,
+    };
+  }
   for (let i = 0; i < params.length; i++) {
     const param = params[i];
     const refusal = valueRefusal(param);
-    if (refusal !== null) return `?${i + 1} ${refusal}. The SQL: ${sqlShown(sql)}`;
+    if (refusal !== null) {
+      return { text: `?${i + 1} ${refusal}. The SQL: ${sqlShown(sql)}`, limit: false };
+    }
     let size = 0;
     if (typeof param === "string") size = Buffer.byteLength(param, "utf8");
     else if (param instanceof Uint8Array) size = param.length;
     if (size > cell_value_max) {
       const kind = typeof param === "string" ? "text" : "a blob";
-      return `parameter ${i + 1} is ${kind} of ${size} bytes; the most is ${cell_value_max}`;
+      return {
+        text: `parameter ${i + 1} is ${kind} of ${size} bytes; the most is ${cell_value_max} ` +
+          "(cell_value_max)",
+        limit: true,
+      };
     }
   }
   return null;
+}
+
+/// The error a statement's refusal is thrown as, from `call`: of class
+/// `limit` when it is one.
+export function statementRefused(
+  prefix: string, refusal: StatementRefusal, call: Function,
+): Error {
+  const error = thrownAt(new Error(`${prefix}: ${refusal.text}`), call);
+  return refusal.limit ? limitError(error) : error;
 }
 
 /// The most characters of a statement an error shows: enough to know
@@ -150,13 +181,13 @@ export function writeRecord(
   writes: Write[], name: string, call: Function, sql: unknown, params: unknown[],
 ): Write {
   if (writes.length >= writes_max) {
-    throw thrownAt(new Error(
-      `${name}: a handle makes at most ${writes_max} writes; this would be write ` +
-      `${writes.length + 1}. Do the rest in a worker.`), call);
+    throw limitError(thrownAt(new Error(
+      `${name}: a handle makes at most ${writes_max} writes (writes_max); this would be write ` +
+      `${writes.length + 1}. Do the rest in a worker.`), call));
   }
   const text = String(sql);
   const refusal = statementRefusal(text, params);
-  if (refusal !== null) throw thrownAt(new Error(`${name}: ${refusal}`), call);
+  if (refusal !== null) throw statementRefused(name, refusal, call);
   const write = new Write(text, params, name);
   writes.push(write);
   return write;
@@ -366,9 +397,9 @@ export function handleAnswerEncode(
     dv.setUint8(pos, items.length); pos += 1;
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
-    throw new Error(
+    throw limitError(new Error(
       `[handle] .${operation}: its writes and dispatches are more than the ` +
-      `${buf.length - start} bytes an answer has room for`);
+      `${buf.length - start} bytes an answer has room for (frame_max)`));
   }
   return itemsEncode(buf, dv, pos, operation, items);
 }
@@ -403,9 +434,9 @@ function itemsEncode(
     if (pos > buf.length || read < entry.text.length) {
       let needed = 0;
       for (const each of items) needed += item_header_size + Buffer.byteLength(each.text, "utf8");
-      throw new Error(
+      throw limitError(new Error(
         `[render] .${operation}: its items are ${needed} bytes, and the answer has room for ` +
-        `${room} after its writes and dispatches`);
+        `${room} after its writes and dispatches (frame_max)`));
     }
     dv.setUint8(header, ItemKind[entry.kind]);
     dv.setUint32(header + 1, written, false);
@@ -426,9 +457,9 @@ function placementIs(kind: RenderItem["kind"]): boolean {
 /// server may still refuse as the render's failure: one of many lines
 /// whose framing does not fit, or a live page's over a stream's event.
 function pageOverLimit(operation: string, bytes: number): Error {
-  return new Error(
+  return limitError(new Error(
     `[render] .${operation}: the page is ${bytes} bytes; the most a response ` +
-    `carries is ${page_max}. Paginate, or render less`);
+    `carries is ${page_max} (page_max). Paginate, or render less`));
 }
 
 const routeIdPattern = /^[0-9a-f]{32}$/;
@@ -501,9 +532,9 @@ export function declarationsEncode(
     for (let i = 0; i < keys.length; i++) {
       const keyBytes = encoder.encode(keys[i]);
       if (keyBytes.length > prefetch_key_max) {
-        throw new Error(
+        throw limitError(new Error(
           `[prefetch] .${operation}: a query is returned under a name of ` +
-          `${keyBytes.length} bytes; the most is ${prefetch_key_max}`);
+          `${keyBytes.length} bytes; the most is ${prefetch_key_max}`));
       }
       dv.setUint8(pos, keyBytes.length); pos += 1;
       buf.set(keyBytes, pos); pos += keyBytes.length;
@@ -512,15 +543,15 @@ export function declarationsEncode(
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
     // Past the end of the buffer: more than the limit, by far.
-    throw new Error(
+    throw limitError(new Error(
       `[prefetch] .${operation}: its declarations (queries and names) are more than ` +
-      `${buf.length - start} bytes; the most is ${declarations_max}`);
+      `${buf.length - start} bytes; the most is ${declarations_max} (declarations_max)`));
   }
   const declarationsLength = pos - start;
   if (declarationsLength > declarations_max) {
-    throw new Error(
+    throw limitError(new Error(
       `[prefetch] .${operation}: its declarations (queries and names) are ` +
-      `${declarationsLength} bytes; the most is ${declarations_max}`);
+      `${declarationsLength} bytes; the most is ${declarations_max} (declarations_max)`));
   }
   return pos;
 }
@@ -582,30 +613,32 @@ const contextDispatchAt = 8 + 16 + 16 + random_seed_size;
 
 export function operationContextRead(args: Uint8Array): OperationContext {
   if (args.length < operation_context_size) {
-    throw new Error(
-      `a CALL of ${args.length} bytes of args has no context (${operation_context_size})`);
+    throw unreadableError(new Error(
+      `a CALL of ${args.length} bytes of args has no context (${operation_context_size})`));
   }
   const dv = new DataView(args.buffer, args.byteOffset, operation_context_size);
   const nowMs = dv.getBigUint64(0, false);
   if (nowMs === 0n || nowMs > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error(`a CALL's time is ${nowMs} ms, not a time this SDK can give a handler`);
+    throw unreadableError(
+      new Error(`a CALL's time is ${nowMs} ms, not a time this SDK can give a handler`));
   }
   const visitor = idRead(args, 8);
   const user = idRead(args, 24);
   if (visitor === null && user !== null) {
-    throw new Error(`a CALL names user ${user} with no visitor`);
+    throw unreadableError(new Error(`a CALL names user ${user} with no visitor`));
   }
   const seed = args.subarray(40, 40 + random_seed_size);
   if (seed.every((byte) => byte === 0)) {
-    throw new Error("a CALL's seed is all zeros: no operation's");
+    throw unreadableError(new Error("a CALL's seed is all zeros: no operation's"));
   }
   const page = idRead(args, contextDispatchAt);
   const order = dv.getUint32(contextDispatchAt + 16, false);
   if ((page === null) !== (order === 0)) {
-    throw new Error(`a CALL's order of dispatch is page ${page} and order ${order}: both or neither`);
+    throw unreadableError(new Error(
+      `a CALL's order of dispatch is page ${page} and order ${order}: both or neither`));
   }
   if (page !== null && visitor === null) {
-    throw new Error("a CALL states an order of dispatch with no visitor");
+    throw unreadableError(new Error("a CALL states an order of dispatch with no visitor"));
   }
   const dispatch = page === null ? null : Object.freeze({ page, order });
   return { now: Number(nowMs), visitor, user, seed, dispatch };
@@ -642,13 +675,14 @@ export function prefetchedRead(
   args: Uint8Array, pos: number, operation: string, keys: PrefetchedKey[],
 ): Record<string, unknown> {
   if (pos >= args.length) {
-    throw new Error(`.${operation}: the CALL ends before its row sets (${args.length} bytes)`);
+    throw unreadableError(
+      new Error(`.${operation}: the CALL ends before its row sets (${args.length} bytes)`));
   }
   const count = args[pos]; pos += 1;
   if (count !== keys.length) {
-    throw new Error(
+    throw unreadableError(new Error(
       `.${operation}: the server sent ${count} row sets for the ${keys.length} queries ` +
-      `of its prefetch`);
+      `of its prefetch`));
   }
   const prefetched: Record<string, unknown> = {};
   const names: string[] = [];
@@ -662,9 +696,9 @@ export function prefetchedRead(
       rows = read.result.rows;
       pos += read.offset;
     } catch (e: any) {
-      throw new Error(
+      throw unreadableError(new Error(
         `.${operation}: the rows of "${info.key}" (row set ${i + 1} of ${count}) could ` +
-        `not be read: ${e?.message ?? e}`);
+        `not be read: ${e?.message ?? e}`));
     }
     prefetched[info.key] = info.mode === "query" ? (rows.length > 0 ? rows[0] : null) : rows;
     names.push(info.key);

@@ -494,6 +494,9 @@ fn walk_result(walk: *Walk, answers: Answers) !void {
             walk.enter("failure", null);
             defer walk.leave();
 
+            // Its class (protocol 26), then its text.
+            _ = std.meta.intToEnum(protocol.FailureClass, try walk.int(.u8, "class")) catch
+                return error.TestUnexpectedResult;
             try walk.rest("text");
         },
         .route_declined => {},
@@ -944,15 +947,46 @@ fn answers_build(arena: std.mem.Allocator, list: *std.ArrayList(Frame), buf: []u
             answer.name,
         ));
     }
-    try list.append(try result_frame(
-        arena,
-        buf,
-        3,
-        .failure,
-        "[handle] .create_order threw: TypeError: x is undefined",
-        .handle,
-        "failure: the CALL failed, its reason for the log",
-    ));
+    // A failure of each class (protocol 26): `[class][text]`.
+    const Failure = struct { class: protocol.FailureClass, text: []const u8, name: []const u8 };
+    const failures = [_]Failure{
+        .{
+            .class = .threw,
+            .text = "[handle] .create_order threw: TypeError: x is undefined",
+            .name = "failure, threw: the CALL failed, its reason for the log",
+        },
+        .{
+            .class = .assertion,
+            .text = "[handle] .create_order: assertion failed (handlers/orders.ts:41:3)",
+            .name = "failure, assertion: the SDK's assert was given false; where, for the log",
+        },
+        .{
+            .class = .limit,
+            .text = "[handle] .create_order: db.execute: more than writes_max (21) writes",
+            .name = "failure, limit: the SDK refused a limit at the call, named",
+        },
+        .{
+            .class = .call_unreadable,
+            .text = "a CALL's seed is all zeros: no operation's",
+            .name = "failure, call_unreadable: the SDK could not read the CALL",
+        },
+    };
+    for (failures) |failure| {
+        var failure_data: Bytes = .{ .buf = &data_buf };
+        failure_data.byte(@intFromEnum(failure.class));
+        failure_data.slice(failure.text);
+        const parsed = protocol.parse_failure(failure_data.written()).?;
+        try testing.expectEqual(failure.class, parsed.class);
+        try list.append(try result_frame(
+            arena,
+            buf,
+            3,
+            .failure,
+            failure_data.written(),
+            .handle,
+            failure.name,
+        ));
+    }
 
     // A worker's RESULTs, by the writer the simulator answers with.
     const worker_results = [_]struct { name: []const u8, result: protocol.WorkerResult }{
@@ -962,7 +996,14 @@ fn answers_build(arena: std.mem.Allocator, list: *std.ArrayList(Frame), buf: []u
             .id = order_id,
             .data = "{\"charge\":\"ch_1\",\"amount\":4999}",
         } } },
-        .{ .name = "a worker's RESULT: it threw", .result = .{ .threw = "Error: card declined" } },
+        .{ .name = "a worker's RESULT: it threw", .result = .{ .failed = .{
+            .class = .threw,
+            .text = "Error: card declined",
+        } } },
+        .{ .name = "a worker's RESULT: an assertion failed", .result = .{ .failed = .{
+            .class = .assertion,
+            .text = "assertion failed (workers/charge.ts:12:5)",
+        } } },
     };
     for (worker_results) |entry| {
         const len = protocol.build_worker_result(&data_buf, entry.result);

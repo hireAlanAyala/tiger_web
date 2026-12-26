@@ -4,9 +4,11 @@
 //! assertion has no message, so what a developer is shown must name its
 //! file and line: on the page, in the server's log and in the failure
 //! record, though the handler caught it and went on; the same for a
-//! worker's, whose failure action runs. Replay fails as it did. The server
-//! is started with `TZ` set to a zone that is not UTC, as is replay, and
-//! a handler's and a worker's dates are UTC's all the same.
+//! worker's, whose failure action runs. Each stops the development
+//! server (class `assertion`, piece 9.5), and `dev` starts it again at
+//! the next save. Replay fails as it did. The server is started with
+//! `TZ` set to a zone that is not UTC, as is replay, and a handler's and
+//! a worker's dates are UTC's all the same.
 //!
 //! In a file of its own, imported by `project_tests.zig` (its head).
 
@@ -121,9 +123,15 @@ test "scaffolded project: a failed assertion names its line, caught or not, and 
     try contains(failed.body, handle_place);
     const reference = failure_page.reference_of(failed.body) orelse
         return error.TestUnexpectedResult;
+    // The server stops at it, and `dev` says where it is.
+    try dev.wait_until_log_count(stopped_said, 1);
     const log_failed = try dev.log_read();
     try contains(log_failed, "[handle] .weigh: assertion failed (at handle (");
     try contains(log_failed, handle_place);
+    try contains(log_failed, "[server]  assertion failed: [handle] .weigh: assertion failed (at ");
+    // A save starts it again.
+    try save(project);
+    try dev.wait_until_serving();
     const items = try dev.request(.GET, "/", null);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, items.body, "weighed"));
 
@@ -135,14 +143,17 @@ test "scaffolded project: a failed assertion names its line, caught or not, and 
     try dev.wait_until_body(.GET, "/", "weighed:done");
     try contains(try dev.log_read(), "weighed at 2020-01-01T12:00:00.000Z");
 
-    // The worker's fails: its failure action runs, not the one it named
-    // after catching it.
+    // The worker's fails, and stops the server too. Started again at a
+    // save, its failure action runs, not the one it named after catching
+    // it.
     const heavy = "0123456789abcdef0123456789abcde0";
     const dispatched = try dev.request(.POST, "/weigh/" ++ heavy, "{\"grams\":500}");
     try dispatched.expect_ok();
-    try dev.wait_until_body(.GET, "/", "weighed:threw");
-    try contains(try dev.log_read(), "it threw: assertion failed (at weigh_again (");
+    try dev.wait_until_log_count(stopped_said, 2);
+    try contains(try dev.log_read(), "an assertion failed: assertion failed (at weigh_again (");
     try contains(try dev.log_read(), worker_place);
+    try save(project);
+    try dev.wait_until_body(.GET, "/", "weighed:threw");
     dev.stop();
 
     // The records on the disk, and replay in the same zone.
@@ -174,6 +185,18 @@ test "scaffolded project: a failed assertion names its line, caught or not, and 
     // Every call of the session, the page that shows a date among them.
     const all = try shell.exec_raw("{cli} replay --all tiger_web.db", .{ .cli = cli_exe });
     try project_tests.replay_expect(all, 0, &.{" same, 0 different;"}, &.{});
+}
+
+/// What `dev` says when its server stopped at an assertion.
+const stopped_said = "stopped at an assertion. Waiting for the next save";
+
+/// A save of the handlers' file, its bytes the same: `dev` starts the
+/// server again, and the lines the records name stay where they are.
+fn save(project: []const u8) !void {
+    var dir = try std.fs.openDirAbsolute(project, .{});
+    defer dir.close();
+
+    try dir.writeFile(.{ .sub_path = "src/weigh.ts", .data = weigh_source });
 }
 
 fn contains(text: []const u8, part: []const u8) !void {

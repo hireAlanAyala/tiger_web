@@ -51,7 +51,8 @@ Socket frame: `[len: u32 BE][crc32: u32 LE][payload]`, CRC as in
 [handlers_fingerprint: u128 BE][build_digest: u128 BE][role: u8]
 ```
 
-- `version` is `protocol_version` (25: rule H, the hand-off, in both
+- `version` is `protocol_version` (26: a failure's class, the first
+  byte of a failure's data; since 25, rule H, the hand-off, in both
   regions, 24 having brought it to the request region; since 22,
   `process` is the id the server started the process with).
 - `process` is this sidecar process's id, never 0: the one the server
@@ -152,7 +153,7 @@ Worker Dispatch, where two of the words carry a run's queries).
 written from `src/framework/shm_layout.zig`.
 
 ```
-Both regions (protocol 25: rule H)
+Both regions (rule H, since protocol 25)
 
 RegionHeader (a block of 64 KiB)
   slot_count: u16 LE @ 0    — number of slots in this region (1 to 32).
@@ -342,13 +343,44 @@ answer to a later one.
 | Flag | Value | Meaning | The client gets |
 |------|-------|---------|-----------------|
 | success | 0x00 | `data` is the function's result | the rendered page |
-| failure | 0x01 | the sidecar ran the CALL and refused it (handler threw, a limit refused at the call, unknown operation); `data` is the reason as text, at most `failure_text_max` (1024) bytes | the failure page, "nothing was changed, trying again will not help", and nothing of the reason |
+| failure | 0x01 | the sidecar ran the CALL and refused it (a handler threw, an assertion failed, a limit refused at the call, a CALL it could not read); `data` is the failure's class and the reason (below) | the failure page, "nothing was changed, trying again will not help", and nothing of the reason |
 | route_declined | 0x02 | no handler's `route` accepted this request | the same response as an unknown URL |
 | rerouted | 0x03 | the named operation's `route` declined and another's accepted; `data` is a `route_prefetch` result | the rendered page, after one more CALL |
 
-With `failure`, the server writes `data` to its own log (`sidecar
-failed: .<operation> (<stage>): <reason>`), cut to `failure_text_max`
-and with unprintable bytes escaped. That log is where an operator reads
+With `failure`, `data` is `[class: u8][text]` (protocol 26):
+
+| Class | Value | Means, in every language | Cause in the failure record (kind) |
+|---|---|---|---|
+| `threw` | 1 | handler code failed in any way but the SDK's assert: a throw of any type, a panic of any origin | `sidecar_failed` (application); a worker's run, `worker_failed` |
+| `assertion` | 2 | the SDK's `assert` was not given true, caught or not; the text says where | `sidecar_assertion` (application) |
+| `limit` | 3 | the SDK refused something at a call, a limit of the wire's (`reference-limits.md`); the text names the limit | `sidecar_limit` (limit) |
+| `call_unreadable` | 4 | the SDK could not read the CALL, and ran no handler | `sidecar_call_unreadable` (protocol) |
+
+The text is at most `failure_text_max` (1024) bytes after the class
+byte, cut on a character; the server reads no more. A failure with no
+class byte, or a byte that is no class, breaks the protocol: the
+request fails, the sidecar's connection is closed and its process
+killed. `packages/vectors/frames.json` holds a failure of each class.
+
+A failure of any class costs the process nothing: it answers its next
+CALL as if this one had not been. An adapter keeps no state from one
+CALL to the next. An adapter that cannot vouch for its own state (a
+panic outside a phase, an exception in its own loop) does not answer:
+it ends its process, and the server fails the CALLs that process held
+and starts another, as for any process that ends.
+
+On a server started with `--failures-on-page` (what `tiger-web dev`
+passes), an `assertion` stops the server: its record is written, its
+failure page sent, then the server exits with code 3, and `dev` says
+the record's text and starts it again at the next save. A worker's
+`assertion` stops such a server too, once its record is written. On
+any other server the request, or the run, fails, and the server goes
+on.
+
+The server writes the text to its own log (`sidecar failed:
+.<operation> (<stage>): <reason>`), with unprintable bytes escaped, and
+the class as the cause in the line that follows it (`given up: ...:
+sidecar_assertion (application), ...`). That log is where an operator reads
 why a request failed; a sidecar's own output may go nowhere. Say which
 function of which operation failed. The client is never sent the
 reason.
@@ -964,7 +996,7 @@ After the RESULT's tag and request id:
 success  [flag: 0x00][operation: u16 BE]
          operation == 0: nothing follows. The run named no operation.
          operation != 0: [id: 16 bytes LE][data: JSON, 2 to worker_result_max bytes]
-failure  [flag: 0x01][text: 0 to worker_result_max bytes]
+failure  [flag: 0x01][class: u8][text: 0 to worker_result_max bytes]
 ```
 
 `operation` is the value of the operation the worker named with
@@ -973,9 +1005,13 @@ it names an operation and one this worker's source names; a RESULT
 that fails either check, or does not parse (bytes after operation 0,
 data under 2 bytes or over the limit, a flag that is neither), fails
 the run as `threw`, with the cause `answer_violation`. With the failure
-flag, `data` is an error text for the server's log: the worker threw,
-or the adapter refused what it did (a second `operation` call, a throw
-after one, a returned value). `route_declined` and `rerouted` break
+flag, `data` is the failure's class (as a request's: `threw`,
+`assertion`, `limit`, `call_unreadable`), then an error text for the
+server's log: the worker threw, an assertion failed, the adapter
+refused a limit or what the worker did (a second `operation` call, a
+throw after one, a returned value). The class goes into the failure
+record; the failure operation is told `ended: "threw"` for each. The
+process takes its next run. `route_declined` and `rerouted` break
 the protocol. `packages/vectors/worker_result_vectors.json` holds
 frames and their meaning for testing an implementation.
 
@@ -1035,7 +1071,7 @@ A column has no type of its own: read each value by its own tag.
 | Name | Value | Description |
 |------|-------|-------------|
 | `frame_max` | 262144 (256 KB) | Maximum payload per slot |
-| `protocol_version` | 25 | Sent in READY; the server refuses any other |
+| `protocol_version` | 26 | Sent in READY; the server refuses any other |
 | `ready_frame_size` | 48 | READY payload, its `role` last |
 | `operation_context_size` | 92 | The operation's time, visitor, user, seed and order of dispatch that begin the args of route_prefetch, handle_render and submitted_prefetch |
 | `session_user_size` | 16 | The user a handle answer's sign-in names |

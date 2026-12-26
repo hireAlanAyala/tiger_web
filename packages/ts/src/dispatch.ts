@@ -39,13 +39,16 @@ import {
 import { DispatchScope, runHandle } from "./worker.js";
 import { ambientInstall, phaseRun } from "./ambient.js";
 import { loadFailureText } from "./load_failure.js";
+import {
+  failureClassCarry, failureClassOf, failureDataWrite, unreadableError,
+} from "./failure.js";
 import { existsSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 // The phase names live in types.ts, which imports nothing, so the build's
 // codegen.ts can share them without loading the sidecar's runtime.
 import {
-  assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
+  invariant as assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
 } from "./types.js";
 export { phaseNames, type PhaseName };
 
@@ -576,15 +579,23 @@ function answerCall(funcIndex: number, requestId: bigint, args: Uint8Array): Uin
 // --- Result builder ---
 
 // Why a CALL could not be answered. The reason goes to the server with
-// the failure, cut to what a RESULT carries of it: the server's log is
-// where it is read, and the client is told only that the request
+// the failure, after its class (protocol 26, failure.ts): the class of
+// what was thrown, or, with nothing thrown, `call_unreadable`, a CALL
+// this SDK could not make sense of, before any handler ran. The text is
+// cut, on a character, to what a RESULT carries of it: the server's log
+// is where it is read, and the client is told only that the request
 // failed. It is told to `report` too, for someone watching this
-// process, with what was thrown when something was.
+// process, with what was thrown when something was. Whatever the class,
+// this process answers its next CALL as if this one had not been.
 function failureResult(requestId: bigint, reason: string, error: unknown = null): Uint8Array {
   report(reason, error);
-  const text = _encoder.encode(reason);
-  return buildResult(requestId, FLAG_FAILURE, text.subarray(0, failure_text_max));
+  const failureClass = error === null ? "call_unreadable" : failureClassOf(error);
+  const length = failureDataWrite(_failureBuf, 0, failureClass, _encoder.encode(reason));
+  return buildResult(requestId, FLAG_FAILURE, _failureBuf.subarray(0, length));
 }
+
+// A failure's data, [class][text], before it is copied into the RESULT.
+const _failureBuf = new Uint8Array(1 + failure_text_max);
 
 // Pre-allocated response buffer — reused across calls (single-threaded).
 // Layout: [tag:1][request_id:8 BE][flag:1][payload...]
@@ -886,7 +897,8 @@ function dispatchHandleRender(
       body = JSON.parse(bodyStr);
     } catch (e: any) {
       console.error(`[1rt] JSON parse fail: bodyLen=${bodyLen} str=${JSON.stringify(bodyStr.slice(0, 80))} pos=${pos} argsLen=${args.length}`);
-      throw e;
+      // The server's own body, after `route` ran: a CALL not read.
+      throw unreadableError(new Error(`${opName}: the CALL's body is not JSON: ${e?.message}`));
     }
   }
 
@@ -957,7 +969,13 @@ function dispatchSubmittedPrefetch(
       `submitted_prefetch of ${opName}: a body of ${bodyLen} bytes in ${args.length} bytes ` +
       "of args");
   }
-  const body = JSON.parse(_decoder.decode(args.subarray(fixed)));
+  let body: unknown;
+  try {
+    body = JSON.parse(_decoder.decode(args.subarray(fixed)));
+  } catch (e: any) {
+    return failureResult(requestId, `submitted_prefetch of ${opName}: the body is not JSON: ` +
+      `${e?.message}`);
+  }
   if (body === null || typeof body !== "object" || Array.isArray(body)) {
     return failureResult(requestId, `submitted_prefetch of ${opName}: the body is not an object`);
   }
@@ -1012,7 +1030,8 @@ function returnedRefusal(returned: unknown): string {
 function phaseError(phase: string, operation: string, e: any): Error {
   const error = new Error(`[${phase}] .${operation}: ${e?.message ?? e}`);
   if (e?.stack) error.stack = `${error.message}\n${String(e.stack).split("\n").slice(1).join("\n")}`;
-  return error;
+  // What it was: an assertion, a limit refused at the call, or a throw.
+  return failureClassCarry(error, e);
 }
 
 /// Run `handle` (and `render`, for a request) and build the RESULT. A

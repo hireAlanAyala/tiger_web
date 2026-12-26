@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const stdx = @import("stdx");
 const failure_record = @import("framework/failure_record.zig");
 const protocol = @import("framework/protocol.zig");
 const http = @import("framework/http.zig");
@@ -360,6 +361,7 @@ pub fn show(
     } else {
         try out.print("kind              {s}\n", .{enum_name(failure_record.Kind, header.kind)});
         try out.print("cause             {s}\n", .{enum_name(failure_record.Cause, header.cause)});
+        try class_write(out, header);
     }
     try out.print("outcome           {s}\n", .{enum_name(failure_record.Outcome, header.outcome)});
     try out.print("applied op        {d}\n", .{header.applied_op});
@@ -387,21 +389,59 @@ pub fn show(
     };
     assert(bytes.len == header.call_len + header.answer_len);
     try call_write(out, bytes[0..header.call_len], names, header.registry_checksum);
-    try answer_write(allocator, out, bytes[0..header.call_len], bytes[header.call_len..]);
+    try answer_write(
+        allocator,
+        out,
+        bytes[0..header.call_len],
+        bytes[header.call_len..],
+        header.protocol_version,
+    );
 }
 
-/// The answer, decoded field by field (`answer_decode`).
+/// A failure the sidecar answered: its class (`protocol.FailureClass`),
+/// which its cause says (`Cause.failure_class`). A record of a protocol before
+/// 26, which had no class, says so: its `sidecar_failed` or
+/// `worker_failed` was any failure the sidecar answered. Nothing for
+/// any other cause.
+fn class_write(out: anytype, header: *const SlotHeader) !void {
+    const cause = std.meta.intToEnum(failure_record.Cause, header.cause) catch return;
+    const class = cause.failure_class() orelse return;
+    if (header.protocol_version < protocol_failure_class) {
+        return out.print("class             none: protocol {d} had no failure classes\n", .{
+            header.protocol_version,
+        });
+    }
+    try out.print("class             {s}\n", .{@tagName(class)});
+}
+
+/// The protocol whose failures carry their class (`protocol.FailureClass`):
+/// a RESULT with the failure flag is `[class][text]` from it on, and was
+/// `[text]` before it.
+pub const protocol_failure_class: u16 = 26;
+
+comptime {
+    assert(protocol.protocol_version >= protocol_failure_class);
+}
+
+/// The answer, decoded field by field (`answer_decode`), as the
+/// protocol it was written in (`protocol_version`, the record's).
 fn answer_write(
     allocator: std.mem.Allocator,
     out: anytype,
     call: []const u8,
     answer: []const u8,
+    protocol_version: u16,
 ) !void {
     try out.print("answer frame      {d} bytes\n", .{answer.len});
     var arena_instance = std.heap.ArenaAllocator.init(allocator);
     defer arena_instance.deinit();
 
-    const decoded = try answer_decode(arena_instance.allocator(), call_function(call), answer);
+    const decoded = try answer_decode(
+        arena_instance.allocator(),
+        call_function(call),
+        answer,
+        protocol_version,
+    );
     for (decoded.fields) |field| try out.print("answer {s: <11}{s}\n", .{
         field.label,
         field.value,
@@ -445,8 +485,17 @@ pub fn call_function(call: []const u8) []const u8 {
 /// flag, the failure's text, the handle's answer (status, session,
 /// writes, dispatches, the render's items) or the route's (operation, id, body,
 /// queries, the names they are read under). Anything cut short is said
-/// as a field, not trusted. Allocates from `arena`.
-pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []const u8) !Decoded {
+/// as a field, not trusted. Read as the protocol `protocol_version` (a
+/// record's own: `failures` shows records of earlier protocols): a
+/// failure's first byte is its class from protocol 26 on
+/// (`protocol_failure_class`), and part of its text before. Allocates
+/// from `arena`.
+pub fn answer_decode(
+    arena: std.mem.Allocator,
+    function: []const u8,
+    answer: []const u8,
+    protocol_version: u16,
+) !Decoded {
     var fields = std.ArrayList(Field).init(arena);
     if (answer.len < protocol.result_prefix_size or
         answer[0] != @intFromEnum(protocol.CallTag.result))
@@ -469,7 +518,7 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
         try fields.append(.{ .label = "data", .value = try bytes_text(arena, reader.bytes) });
         return .{ .fields = fields.items, .page = null };
     }) {
-        .failure => fields.append(.{ .label = "text", .value = try quoted(arena, reader.bytes) }),
+        .failure => failure_decode(arena, &fields, &reader, protocol_version),
         .route_declined => {},
         .rerouted => route_answer_decode(arena, &fields, &reader),
         .success => if (route)
@@ -498,6 +547,24 @@ pub fn answer_decode(arena: std.mem.Allocator, function: []const u8, answer: []c
         ) });
     }
     return .{ .fields = fields.items, .page = page };
+}
+
+/// A failure's data: `[class][text]` from protocol 26, `[text]` before
+/// (`answer_decode`).
+fn failure_decode(
+    arena: std.mem.Allocator,
+    fields: *std.ArrayList(Field),
+    reader: *Reader,
+    protocol_version: u16,
+) !void {
+    if (protocol_version >= protocol_failure_class) {
+        const class_byte = (try reader.take(1))[0];
+        try fields.append(.{ .label = "class", .value = enum_name(
+            protocol.FailureClass,
+            class_byte,
+        ) });
+    }
+    try fields.append(.{ .label = "text", .value = try quoted(arena, reader.bytes[reader.pos..]) });
 }
 
 /// `[status_len][status][session][user, when it names one][keep]
@@ -1288,7 +1355,8 @@ test "failures command: an answer is decoded, and two are compared by what they 
     var recorded_buffer: [256]u8 = undefined;
     var now_buffer: [256]u8 = undefined;
     const recorded_bytes = test_handle_answer(&recorded_buffer, "ok", "<p>a</p>\n<p>seen=1</p>");
-    const recorded = try answer_decode(arena, "handle_render", recorded_bytes);
+    const version = protocol.protocol_version;
+    const recorded = try answer_decode(arena, "handle_render", recorded_bytes, version);
     var output = std.ArrayList(u8).init(testing.allocator);
     defer output.deinit();
 
@@ -1320,6 +1388,7 @@ test "failures command: an answer is decoded, and two are compared by what they 
         arena,
         "handle_render",
         test_handle_answer(&now_buffer, "sold_out", "<p>a</p>\n<p>seen=2</p>"),
+        version,
     );
     try testing.expectEqual(@as(u32, 2), try answers_compare(output.writer(), &recorded, &now));
     try expect_has(
@@ -1335,8 +1404,10 @@ test "failures command: an answer is decoded, and two are compared by what they 
     // A failure where an answer was: the flag and what each held.
     output.clearRetainingCapacity();
     var failure_buffer: [64]u8 = undefined;
-    const failure_len = protocol.build_result(&failure_buffer, 9, .failure, "[handle] .x: boom").?;
-    const failed = try answer_decode(arena, "handle_render", failure_buffer[0..failure_len]);
+    const failure_data = [_]u8{@intFromEnum(protocol.FailureClass.threw)} ++ "[handle] .x: boom".*;
+    const failure_len = protocol.build_result(&failure_buffer, 9, .failure, &failure_data).?;
+    const failure_frame = failure_buffer[0..failure_len];
+    const failed = try answer_decode(arena, "handle_render", failure_frame, version);
     _ = try answers_compare(output.writer(), &recorded, &failed);
     try expect_has(output.items, "  flag\n    recorded      success\n    now           failure\n");
     try expect_has(
@@ -1345,6 +1416,76 @@ test "failures command: an answer is decoded, and two are compared by what they 
     );
 
     // Cut short: said, not trusted.
-    const cut = try answer_decode(arena, "handle_render", recorded_bytes[0..20]);
+    const cut = try answer_decode(arena, "handle_render", recorded_bytes[0..20], version);
     try testing.expectEqualStrings("cut short", cut.fields[cut.fields.len - 1].label);
+}
+
+test "failures command: a failure is read by its record's own protocol, an old one's text whole" {
+    var call: [32]u8 = undefined;
+    const call_len = protocol.build_call(&call, 9, "handle_render", "").?;
+    var frames: [96]u8 = undefined;
+    stdx.copy_disjoint(.exact, u8, frames[0..call_len], call[0..call_len]);
+    const text = "[handle] .create_thing: boom";
+
+    var output = std.ArrayList(u8).init(testing.allocator);
+    defer output.deinit();
+
+    // A record of protocol 25: its answer is `[flag][text]`, no class.
+    // Its first byte, `[`, is its text's, never taken for a class.
+    const old_len = protocol.build_result(frames[call_len..], 9, .failure, text).?;
+    var header = SlotHeader{
+        .reference = 0xabc,
+        .registry_checksum = test_registry,
+        .protocol_version = protocol_failure_class - 1,
+        .operation = 7,
+        .slot_kind = @intFromEnum(failure_record.SlotKind.request),
+        .stage = @intFromEnum(failure_record.Stage.handle_pending),
+        .kind = @intFromEnum(failure_record.Kind.application),
+        .cause = @intFromEnum(failure_record.Cause.sidecar_failed),
+        .outcome = @intFromEnum(failure_record.Outcome.failed),
+        .call_number = 1,
+        .call_len = @intCast(call_len),
+        .answer_len = @intCast(old_len),
+    };
+    const old_frames = frames[0 .. call_len + old_len];
+    try show(testing.allocator, output.writer(), &header, test_names, old_frames);
+    try expect_has(output.items, "cause             sidecar_failed\n");
+    try expect_has(output.items, "class             none: protocol 25 had no failure classes\n");
+    try expect_has(output.items, "answer text       \"" ++ text ++ "\"\n");
+    try testing.expect(std.mem.indexOf(u8, output.items, "answer class") == null);
+
+    // The same bytes read as protocol 26 would lose the `[`: what the
+    // record's version is for.
+    var arena_instance = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_instance.deinit();
+
+    const as_new = try answer_decode(
+        arena_instance.allocator(),
+        "handle_render",
+        frames[call_len..][0..old_len],
+        protocol_failure_class,
+    );
+    try testing.expectEqualStrings("(unknown)", as_new.field("class").?);
+
+    // A record of this protocol: `[flag][class][text]`, its class shown
+    // from its cause and from its answer.
+    output.clearRetainingCapacity();
+    const data = [_]u8{@intFromEnum(protocol.FailureClass.assertion)} ++ text.*;
+    const new_len = protocol.build_result(frames[call_len..], 9, .failure, &data).?;
+    header.protocol_version = protocol.protocol_version;
+    header.cause = @intFromEnum(failure_record.Cause.sidecar_assertion);
+    header.answer_len = @intCast(new_len);
+    const new_frames = frames[0 .. call_len + new_len];
+    try show(testing.allocator, output.writer(), &header, test_names, new_frames);
+    try expect_has(output.items, "cause             sidecar_assertion\n");
+    try expect_has(output.items, "class             assertion\n");
+    try expect_has(output.items, "answer class      assertion\n");
+    try expect_has(output.items, "answer text       \"" ++ text ++ "\"\n");
+
+    // A worker's run that threw, of this protocol: class threw.
+    output.clearRetainingCapacity();
+    header.slot_kind = @intFromEnum(failure_record.SlotKind.worker_run);
+    header.cause = @intFromEnum(failure_record.Cause.worker_failed);
+    try show(testing.allocator, output.writer(), &header, test_names, null);
+    try expect_has(output.items, "class             threw\n");
 }

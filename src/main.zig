@@ -1541,17 +1541,24 @@ fn sidecar_kills_carry_out(state: *RunState) void {
 
 /// The server found it cannot go on serving correctly (`Server.stop`,
 /// said in its log where it was found): the sidecars it started are
-/// killed, as at a stop signal, and it exits with 1, before it runs
-/// again. Called after every call into the server.
+/// killed, as at a stop signal, and it exits with 1 (with
+/// `failure_record.assertion_stop_exit_code` at an assertion on a
+/// development server: piece 9.5), before it runs again. Called after
+/// every call into the server.
 fn server_stop_check(state: *RunState) void {
     const reason = state.server.stop orelse return;
     log.err("the server stops: {s}", .{switch (reason) {
         .sidecar_not_child => "a sidecar process is not the process the server started " ++
             "(its start line, above)",
         .slots_quarantined => "every request slot is quarantined (above)",
+        .assertion => "an assertion failed (its record, above): a development server " ++
+            "(--failures-on-page) stops at one",
     }});
     if (state.supervision) |*supervision| supervision.supervisor.shutdown();
-    std.process.exit(1);
+    std.process.exit(switch (reason) {
+        .sidecar_not_child, .slots_quarantined => 1,
+        .assertion => failure_record.assertion_stop_exit_code,
+    });
 }
 
 /// The signal that asked a server that runs its sidecars to stop

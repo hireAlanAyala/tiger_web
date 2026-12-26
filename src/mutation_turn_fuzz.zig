@@ -1936,7 +1936,7 @@ fn transfer_answer(env: *Env, call: Call, seen: HandleRender) void {
     }
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
-        return result_write(env, call, .failure, "the handler threw");
+        return result_write(env, call, .failure, "\x01the handler threw");
     }
 
     assert(seen.row_set_count == 2);
@@ -1989,7 +1989,7 @@ fn read_answer(env: *Env, call: Call, seen: HandleRender) void {
     }
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
-        return result_write(env, call, .failure, "the handler threw");
+        return result_write(env, call, .failure, "\x01the handler threw");
     }
     var rows: [accounts_max]AccountRow = undefined;
     const count: u8 = if (seen.operation == .get_product_inventory) 1 else env.model.accounts_count;
@@ -2039,7 +2039,7 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
     }
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
-        return result_write(env, call, .failure, "route threw");
+        return result_write(env, call, .failure, "\x01route threw");
     }
     var encoder: Encoder = .{ .buffer = env.answer };
     if (read) {

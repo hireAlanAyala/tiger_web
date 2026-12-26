@@ -438,17 +438,18 @@ fn named_random(fuzz: *Fuzz) protocol.WorkerResult {
 }
 
 /// A run's process answers with a RESULT that is a worker's: it named
-/// nothing, it named one operation, or it threw.
+/// nothing, it named one operation, or it failed, of any class.
 fn fuzz_answer(fuzz: *Fuzz) void {
     const slot = pick_writer(fuzz, .in_flight, .live) orelse return;
     var payload: [protocol.worker_result_payload_max]u8 = undefined;
-    const Kind = enum { none, named, threw };
+    const Kind = enum { none, named, failed };
     const result: protocol.WorkerResult = switch (fuzz.prng.enum_uniform(Kind)) {
         .none => .none,
         .named => named_random(fuzz),
-        .threw => .{
-            .threw = data_random(fuzz, len_random(fuzz, 0, constants.worker_result_max)),
-        },
+        .failed => .{ .failed = .{
+            .class = fuzz.prng.enum_uniform(protocol.FailureClass),
+            .text = data_random(fuzz, len_random(fuzz, 0, constants.worker_result_max)),
+        } },
     };
     const payload_len = protocol.build_worker_result(&payload, result);
     finish_result(fuzz, slot, fuzz.models[slot].request_id, payload[0..payload_len]);
@@ -470,10 +471,11 @@ fn fuzz_answer(fuzz: *Fuzz) void {
             assert(std.mem.eql(u8, entry.result_data_slice(), named.data));
             fuzz.counters.ends_named += 1;
         },
-        .threw => |text| {
-            assert(entry.result_kind == .threw);
-            assert(entry.run_failure == .threw);
-            assert(std.mem.eql(u8, entry.result_data_slice(), text));
+        .failed => |failed| {
+            assert(entry.result_kind == .failed);
+            assert(entry.run_failure == .failed);
+            assert(entry.result_class.? == failed.class);
+            assert(std.mem.eql(u8, entry.result_data_slice(), failed.text));
             fuzz.counters.ends_threw += 1;
         },
     }
@@ -541,11 +543,14 @@ fn fuzz_answer_malformed(fuzz: *Fuzz) void {
             stdx.copy_disjoint(.exact, u8, buf[3..][0..len], data_random(fuzz, len));
             break :payload buf[0 .. 3 + len];
         },
+        // A failure's text past the limit, after its class byte (which
+        // does not count toward the limit).
         .threw_text_over => payload: {
             buf[0] = 1;
-            const len = len_random(fuzz, constants.worker_result_max + 1, buf.len - 1);
-            stdx.copy_disjoint(.exact, u8, buf[1..][0..len], data_random(fuzz, len));
-            break :payload buf[0 .. 1 + len];
+            buf[1] = @intFromEnum(fuzz.prng.enum_uniform(protocol.FailureClass));
+            const len = len_random(fuzz, constants.worker_result_max + 1, buf.len - 2);
+            stdx.copy_disjoint(.exact, u8, buf[2..][0..len], data_random(fuzz, len));
+            break :payload buf[0 .. 2 + len];
         },
     };
     assert(protocol.parse_worker_result(payload) == null);

@@ -21,11 +21,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { submittedOf } from "../src/dispatch.ts";
 import { status_unknown_max } from "../src/answer.ts";
+import { assert } from "../src/assert.ts";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
-  buildCallFrame, cell_value_max, declarations_max, frame_max, operation_context_size, page_max,
-  ItemKind, items_max, ProcessRole, queries_max, HandoffRegion, ResultFlag, sql_max, writes_max,
+  buildCallFrame, cell_value_max, declarations_max, FailureClass, frame_max,
+  operation_context_size, page_max, ItemKind, items_max, ProcessRole, queries_max, HandoffRegion,
+  ResultFlag, sql_max, writes_max,
 } from "../src/protocol_generated.ts";
 
 if (process.platform !== "linux") {
@@ -125,6 +127,20 @@ const cronOperations = ["cron_sweep"];
 
 const handlers: Record<string, any> = {
   db_writes_over: writesThen(writes_max + 1, 0),
+  // A handle that throws, and one whose assertion fails (caught, which
+  // does not keep it from failing): with a limit (db_writes_over) and a
+  // CALL not read, a failure of each class.
+  throws_handle: {
+    handle: () => { throw new TypeError("x is undefined"); },
+    render: (_ctx: any, p: any) => p.html("t"),
+  },
+  asserts_handle: {
+    handle: (ctx: any) => {
+      try { assert(ctx.id === "no id"); } catch { /* the handle goes on */ }
+      return "ok";
+    },
+    render: (_ctx: any, p: any) => p.html("a"),
+  },
   db_writes_at_limit: writesThen(writes_max, 10),
   sql_empty: { handle: (_ctx: any, db: any) => { db.execute(""); return "ok"; } },
   sql_over: { handle: (_ctx: any, db: any) => { db.execute("x".repeat(sql_max + 1)); return "ok"; } },
@@ -691,8 +707,17 @@ async function handle(operation: string) {
   return call("handle_render", handleRenderArgs(operation, 0, []));
 }
 
+/** A failure's text, after its class (protocol 26). */
 function failure(answer: { flag: number; data: Uint8Array }): string {
-  return answer.flag === ResultFlag.failure ? decoder.decode(answer.data) : `(flag ${answer.flag})`;
+  return answer.flag === ResultFlag.failure
+    ? decoder.decode(answer.data.subarray(1)) : `(flag ${answer.flag})`;
+}
+
+/** A failure's class, by its name (failure.ts), or what the answer is. */
+function failureClass(answer: { flag: number; data: Uint8Array }): string {
+  if (answer.flag !== ResultFlag.failure) return `(flag ${answer.flag})`;
+  const name = Object.entries(FailureClass).find(([, value]) => value === answer.data[0]);
+  return name === undefined ? `(class ${answer.data[0]})` : name[0];
 }
 
 /** The write count of a successful handle answer with status "ok". */
@@ -704,12 +729,40 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 {
   const overDb = failure(await handle("db_writes_over"));
   check("db.execute: the 22nd write fails the request",
-    overDb.includes(`db.execute: a handle makes at most ${writes_max} writes; this would be write 22`),
-    overDb);
+    overDb.includes(`db.execute: a handle makes at most ${writes_max} writes (writes_max); ` +
+      "this would be write 22"), overDb);
   check("db.execute: from the handler's own line", overDb.includes(thisFile), overDb);
   const atLimit = await handle("db_writes_at_limit");
   check("21 writes are answered, and counted 21", writeCount(atLimit) === writes_max,
     `flag ${atLimit.flag}, count ${writeCount(atLimit)}`);
+}
+
+// --- A failure's class (protocol 26): a throw, an assertion, a limit
+// refused at the call and a CALL not read, each followed by a CALL this
+// same process answers as if no failure had come before it (the
+// adapters' contract, 2.7: a failed CALL costs its process nothing).
+{
+  const cases: Array<[string, () => Promise<{ flag: number; data: Uint8Array }>, string,
+    (text: string) => boolean]> = [
+    ["a throw", () => handle("throws_handle"), "threw",
+      (text) => text.startsWith("[handle] .throws_handle: x is undefined")],
+    ["an assertion", () => handle("asserts_handle"), "assertion",
+      (text) => text.startsWith("[handle] .asserts_handle: assertion failed (") &&
+        text.includes(thisFile)],
+    ["a limit", () => handle("db_writes_over"), "limit",
+      (text) => text.includes("(writes_max)")],
+    ["a CALL not read", () => call("handle_render", new Uint8Array(3)), "call_unreadable",
+      (text) => text.length > 0],
+  ];
+  for (const [what, failing, expected, textOk] of cases) {
+    const answer = await failing();
+    check(`${what}: its class is ${expected}`, failureClass(answer) === expected,
+      `${failureClass(answer)} ${failure(answer)}`);
+    check(`${what}: its text after the class`, textOk(failure(answer)), failure(answer));
+    const next = await handle("db_writes_at_limit");
+    check(`${what}: the same process answers the next CALL`,
+      writeCount(next) === writes_max, `flag ${next.flag}`);
+  }
 }
 
 // --- SQL: 1 to sql_max bytes, at the call.

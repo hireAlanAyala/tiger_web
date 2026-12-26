@@ -34,10 +34,11 @@
 // catches it and goes on must not have its run taken as one that named
 // nothing.
 
+import { limitError } from "./failure.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { worker_result_max } from "./protocol_generated.js";
 import { bodyJson, idBytes, idPattern } from "./worker.js";
-import { assert, type Actions } from "./types.js";
+import { invariant as assert, type Actions } from "./types.js";
 
 /** One `action.<name>(id, data)` call, in wire form. */
 export interface OperationCall {
@@ -176,8 +177,9 @@ function call(name: string, id: unknown, data: unknown): void {
       `action.${name}: the worker .${scope.worker} has already ended. A worker names its ` +
       `action before it returns, not from a callback that outlives its run.`);
   }
-  const refuse = (reason: string): never => {
-    const error = new Error(`action.${name}: ${reason}`);
+  const refuse = (reason: string, limit = false): never => {
+    const made = new Error(`action.${name}: ${reason}`);
+    const error = limit ? limitError(made) : made;
     if (scope.refused === null) scope.refused = error;
     throw error;
   };
@@ -199,7 +201,8 @@ function call(name: string, id: unknown, data: unknown): void {
   if ("refused" in checked) return refuse(checked.refused);
   const dataBytes = encoder.encode(checked.json);
   if (dataBytes.length > worker_result_max) {
-    refuse(`the data is ${dataBytes.length} bytes of JSON; the most is ${worker_result_max}`);
+    refuse(`the data is ${dataBytes.length} bytes of JSON; the most is ${worker_result_max} ` +
+      "(worker_result_max)", true);
   }
   scope.call = { name, operation: value, id: idBytes(id as string), data: dataBytes };
 }

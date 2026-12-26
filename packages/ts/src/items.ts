@@ -52,6 +52,7 @@ import {
 } from "./protocol_generated.js";
 import { checkedIs } from "./rows.js";
 import { jsonLoss } from "./worker.js";
+import { limitError } from "./failure.js";
 
 export type RenderItemKind = keyof typeof ItemKind;
 
@@ -137,9 +138,9 @@ export function pageMake(): Page {
       }
       const bytes = state.markupBytes + Buffer.byteLength(markup, "utf8");
       if (bytes > page_max) {
-        throw refuse(state, new Error(
+        throw refuse(state, limitError(new Error(
           `${what}: the page's markup would be ${bytes} bytes; the most a response ` +
-          `carries is ${page_max}. Paginate, or render less`));
+          `carries is ${page_max} (page_max). Paginate, or render less`)));
       }
       if (where === null) push(state, "html", markup, what);
       else push(state, where.kind, `${where.selector}\n${markup}`, what);
@@ -148,7 +149,7 @@ export function pageMake(): Page {
     },
     remove(selector: string): void {
       const refusal = selectorRefusal(selector);
-      if (refusal !== null) throw new Error(`page.remove(selector): ${refusal}`);
+      if (refusal !== null) throw selectorRefused("page.remove(selector)", refusal);
       push(state, "remove", selector, "page.remove(selector)");
     },
     sig(values: Record<string, boolean | number | string>): void {
@@ -223,9 +224,9 @@ function push(state: PageState, kind: RenderItemKind, text: string, what: string
   }
   if (state.refused !== null) throw state.refused;
   if (state.items.length === items_max) {
-    throw refuse(state, new Error(
+    throw refuse(state, limitError(new Error(
       `${what}: piece ${items_max + 1} of the page; a render writes at most ${items_max} ` +
-      `pieces`));
+      `pieces (items_max)`)));
   }
   state.items.push(Object.freeze({ kind, text }));
 }
@@ -252,7 +253,9 @@ function placeRead(place: unknown): { kind: typeof placeKeys[number]; selector: 
   }
   const selector = (place as Record<string, unknown>)[kind];
   const refusal = selectorRefusal(selector);
-  if (refusal !== null) throw new Error(`page.html(markup, { ${kind}: selector }): ${refusal}`);
+  if (refusal !== null) {
+    throw selectorRefused(`page.html(markup, { ${kind}: selector })`, refusal);
+  }
   return { kind, selector: selector as string };
 }
 
@@ -262,21 +265,37 @@ const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\
 /// a string of 1 to `selector_max` bytes with no control character.
 /// What it says is the browser's to read; the build checks a literal
 /// one (src/client_selector.zig).
-function selectorRefusal(selector: unknown): string | null {
-  if (typeof selector !== "string") return `selector is ${describe(selector)}; it is a string`;
-  if (selector.length === 0) return "the selector is empty; it names the one element to change";
+/// Its length past `selector_max` is a limit (class `limit`, failure.ts);
+/// the rest are throws.
+function selectorRefusal(selector: unknown): { text: string; limit: boolean } | null {
+  const refused = (text: string) => ({ text, limit: false });
+  if (typeof selector !== "string") {
+    return refused(`selector is ${describe(selector)}; it is a string`);
+  }
+  if (selector.length === 0) {
+    return refused("the selector is empty; it names the one element to change");
+  }
   const bytes = Buffer.byteLength(selector, "utf8");
   if (bytes > selector_max) {
-    return `the selector is ${bytes} bytes; a selector is at most ${selector_max}`;
+    return {
+      text: `the selector is ${bytes} bytes; a selector is at most ${selector_max} (selector_max)`,
+      limit: true,
+    };
   }
   const control = /[\x00-\x1f\x7f]/.exec(selector);
   if (control !== null) {
     const code = control[0].charCodeAt(0).toString(16).padStart(4, "0").toUpperCase();
-    return `the selector holds the control character U+${code} at ${control.index}; it holds none`;
+    return refused(
+      `the selector holds the control character U+${code} at ${control.index}; it holds none`);
   }
   // Encoded as UTF-8 it would be U+FFFD: another selector than written.
-  if (loneSurrogate.test(selector)) return "the selector holds a lone surrogate";
+  if (loneSurrogate.test(selector)) return refused("the selector holds a lone surrogate");
   return null;
+}
+
+function selectorRefused(what: string, refusal: { text: string; limit: boolean }): Error {
+  const error = new Error(`${what}: ${refusal.text}`);
+  return refusal.limit ? limitError(error) : error;
 }
 
 function refuse(state: PageState, error: Error): Error {
@@ -343,9 +362,9 @@ function jsonLine(what: string, value: object): string {
     } else if (code === 0x7b || code === 0x5b) {
       depth += 1;
       if (depth > json_depth_max) {
-        throw new Error(
+        throw limitError(new Error(
           `${what}: its JSON nests more than ${json_depth_max} deep, the piece's own object ` +
-          `counted`);
+          `counted (json_depth_max)`));
       }
     } else if (code === 0x7d || code === 0x5d) {
       depth -= 1;
