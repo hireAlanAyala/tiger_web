@@ -12,7 +12,8 @@ reader and by the architecture chat; both said build, with changes.
 
 1. **The command is `tiger-web check`**, apart from `build`, so that a
    build stays fast.
-2. **Rules live in `rules.sql`, beside `schema.sql`.** A rule is a query
+2. **Rules live in `rules.sql`, beside `schema.sql`** (later, not in the
+   first version: below). A rule is a query
    that returns the rows that break it: SQL, so it is the same in every
    language and needs no library.
 3. **`before.<table>` is that table as it was one commit before**, so a
@@ -72,9 +73,10 @@ rules for the end of a run were proposed and dropped: a rule about what
 one action should do is that handler written twice, and its place is an
 `assert` in the handler.
 
-Open, for the owner: whether `rules.sql` belongs in the first release, or
-waits until a real application has a rule none of the primitives can hold
-(a total across rows, a step from one state to another).
+**`rules.sql` and `before.` are not in the first version** (the owner,
+2026-12-26). They wait until a real application has a rule none of the
+primitives can hold (a total across rows, a step from one state to
+another). Rulings 2 and 3 say what they are when that day comes.
 
 ## `maybe`: what must be tried
 
@@ -137,7 +139,6 @@ run; and whether the name misleads people who know `Maybe` as a type.
 - [ ] The first version: the driver, the framework's own findings, the
       report of what was reached, shortening, kept runs.
 - [ ] `maybe`.
-- [ ] `rules.sql`, then `before.`.
 - [ ] Runs that keep going until stopped.
 - [ ] Workers' ends, a crash and the request sent again, the quiet end.
 
@@ -171,7 +172,8 @@ What it also says:
 
 - **The failure page noticed none of the eight.** Every one was a wrong
   answer that looked right. Without rules `check` would have passed all
-  eight shops, so `rules.sql` is not an extra.
+  eight shops, so what finds such a bug is an `assert`
+  or a constraint the developer wrote.
 - The weakest was a transfer from a product to itself: 8 seeds of 10,
   the last after 9,741 requests. A short run can miss such a bug.
 
@@ -182,3 +184,14 @@ What it does not show:
   the report must name such actions.
 - One small shop, whose fields are named as its columns are.
 - No bug that needs a worker to fail, a crash, or two requests at once.
+
+## Owed beside it, to be designed
+
+Both ruled in by the owner, 2026-12-26; the syntax is not decided.
+
+- **Ordinary tests**: a developer writes the steps and the answers they
+  expect ("cancel the order: the stock is back"). `check` does not
+  replace them.
+- **A refusal that says why.** A route that returns null is answered with
+  "invalid request" and nothing more, so a name that is too long cannot
+  be told so. Found while fixing the example shop.
