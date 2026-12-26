@@ -1,5 +1,5 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, RenderContext, Page } from "tigerweb-node";
-import { price } from "tigerweb-node";
+import { price } from "./money.js";
 
 // The products, or with `?q=` those whose name holds it: one action,
 // as one method and path is one action.

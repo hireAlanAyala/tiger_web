@@ -2,7 +2,7 @@
 //
 // Handlers import types and utilities from "tigerweb-node":
 //   import type { RouteRequest, HandleContext, WriteDb } from "tigerweb-node";
-//   import { price, value } from "tigerweb-node";
+//   import { assert, value } from "tigerweb-node";
 //   import { action, worker } from "tigerweb-node";
 
 export type {
@@ -25,12 +25,7 @@ export type {
   RenderContext,
 } from "./types.js";
 
-export {
-  assert,
-  unreachable,
-  price,
-  shortId,
-} from "./types.js";
+export { assert } from "./assert.js";
 
 export { matchRoute } from "./routing.js";
 

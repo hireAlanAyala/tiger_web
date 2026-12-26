@@ -948,8 +948,8 @@ pub fn SidecarAnswerType(comptime App: type) type {
             }
             refusal_told(slot, .status_unknown, "returned the status \"{s}\", which is not one " ++
                 "the build read in it", .{shown});
-            // Of no use: the answer is refused.
-            return .storage_error;
+            // Of no use: the answer is refused (`refusal_cause`).
+            return .ok;
         }
 
         /// A status that is not `ok` is a refusal, and a refusal changes
@@ -1009,7 +1009,10 @@ pub fn SidecarAnswerType(comptime App: type) type {
             // The keep byte, the write count, then (read by the
             // dispatches section) the dispatch count.
             if (pos + 3 > data.len) return error.Short;
-            if (data[pos] > 1 or (data[pos] == 1 and slot.handle_status == .ok)) {
+            // Of a status that was refused, the keep byte says nothing:
+            // the status is not the `ok` that stands in for it.
+            const ok = slot.handle_status == .ok and slot.refusal_cause == null;
+            if (data[pos] > 1 or (data[pos] == 1 and ok)) {
                 log.mark.warn("ref={x:0>32}: sidecar: handle RESULT refused: .{s} answered " ++
                     "keep byte {d} with status {s}", .{
                     reference,

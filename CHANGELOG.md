@@ -18,6 +18,30 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
     its first trip. With 64 clients at once the example's `create_order` went from 60,000 to 38,000
     a second; with one client it did not change.
 
+- [#107](https://github.com/hireAlanAyala/tiger_web/pull/107)
+
+  The build holds a render to its handle's statuses both ways: a branch for each status the handle
+  returns, and none for a status it does not. A misspelled or left-over branch stops the build,
+  which names the status that was meant when one is near.
+
+  - Breaking: a branch for a status the handle never returns is refused, `case "ok"` too, which
+    the build asked for before. Remove it.
+  - Breaking: only a test of `ctx.status` in the render itself counts. `const { status } = ctx`, or
+    a test inside a function written in the render, no longer does: write `ctx.status`.
+  - `storage_error`, a status nothing ever answered, is gone from every project's list.
+
+- [#105](https://github.com/hireAlanAyala/tiger_web/pull/105)
+
+  An assertion is its condition alone and cannot be caught away; the SDK holds no helper of a
+  shop's; handlers and workers run in UTC.
+
+  - Breaking: `assert(condition: boolean)` takes no message, and only `true` or `false`. A failure
+    names the file and line, and fails the phase or the worker's run even when the code catches it.
+  - Breaking: `unreachable`, `price` and `shortId` are gone from `tigerweb-node`. Copy the ones you
+    use.
+  - Breaking for code that read the machine's time zone: it is UTC, whatever `TZ` says. Name another
+    where you print a time.
+
 - [#101](https://github.com/hireAlanAyala/tiger_web/pull/101)
 
   `tiger-web dev` says at once when it cannot work where it is run, and the guide says how to run

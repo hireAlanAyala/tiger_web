@@ -288,7 +288,11 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 
 Each of the four functions is given the time of the action: `req.now`
 in `route`, `ctx.now` in `prefetch`, `handle` and `render`. It is a number of milliseconds since 1970 (Unix time), what
-`Date.now()` returns, so `new Date(ctx.now)` works.
+`Date.now()` returns, so `new Date(ctx.now)` works. Your code runs in
+UTC, whatever the machine's time zone or `TZ` is, workers and replay
+too: `getHours()`, `new Date(2026, 0, 1)` and `toLocaleString()` mean
+UTC. For another zone, name it:
+`toLocaleString("en-US", { timeZone: "Europe/Berlin" })`.
 
 The server takes it once, when the action starts, and gives the same
 value to every function of that action, over one round trip or two,

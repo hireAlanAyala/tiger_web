@@ -22,9 +22,15 @@
 #                         check (the TypeScript example's project), tidy,
 #                         scripts --help
 #   build ci -- scan      CI's canonical scan (--registry-check) and the
-#                         freshness of examples/ecommerce-zig/generated/
+#                         freshness of examples/ecommerce-zig/generated/,
+#                         of the reference pages, of packages/vectors/ and
+#                         of the Rust SDK's generated constants
 #   build unit-test, build bench, build test, build test-sidecar,
 #   build fuzz -- smoke, build test-adapter: the rest of CI's test job
+#   build test-rust       CI's rust job: the Rust SDK on its pinned
+#                         toolchain, refusing any other (rustfmt, clippy,
+#                         its tests; src/scripts/test_rust.sh). Fails,
+#                         never skips, where that toolchain is missing
 #   build ledger          after bench, and not in CI: the large writes of
 #                         a fixed size in the production server, against
 #                         src/write_ledger.txt (src/write_ledger.zig)
@@ -111,6 +117,7 @@ else
         "build test-sidecar"
         "build fuzz -- smoke"
         "build test-adapter"
+        "build test-rust"
         "build test-integration"
         "build test-project"
         "build test-client"

@@ -271,33 +271,27 @@ Errors are split across three layers: framework, handle, and render.
 
 **Framework handles infrastructure errors.** If storage returns `busy` (transient),
 the framework retries next tick — the handler never runs. If storage returns `err`
-(permanent), the framework skips the handler and sends `storage_error` status
-directly to the render function. The user's `[handle]` function only runs when
-prefetch succeeded and the data is in the cache.
+(permanent), the framework answers with its own page and runs neither the
+handler nor the render (`decision-teapot.md`). The user's `[handle]` function
+only runs when prefetch succeeded and the data is in the cache.
 
 **Handle decides domain errors.** The handler checks business logic and returns a
 status: `ok`, `not_found`, `insufficient_inventory`, `version_conflict`, etc. It
 never sees infrastructure errors.
 
-**Render presents all errors.** The `[render]` function receives the status —
-whether it came from the framework (`storage_error`) or the handler
-(`insufficient_inventory`) — and returns HTML. In practice, render functions use
-a single catch-all for all non-ok statuses:
+**Render presents the handle's.** The `[render]` function is given the status
+its handle returned, and writes the page for it. It has a branch for each,
+and the build holds it to that both ways (`annotation_render_checks.zig`):
 
 ```ts
 // [render] .create_product
-function renderCreateProduct(status, ctx) {
-  if (status !== "ok") return `<div class="error">${status}</div>`;
-  return `<div class="product">Created</div>`;
+export function render(ctx, page) {
+  switch (ctx.status) {
+    case "ok": page.html(`<div class="product">Created</div>`); return;
+    case "version_conflict": page.html(`<div class="error">Product already exists</div>`); return;
+  }
 }
 ```
-
-`storage_error` gets the same treatment as every other error — no special case
-needed. The framework doesn't force the user to handle it explicitly because
-the catch-all pattern already covers it. This holds for local SQLite (where
-storage errors are rare) and for third-party databases (where network errors
-are common) — the user's render function handles both without knowing the
-difference.
 
 ## Sidecar failure
 

@@ -356,24 +356,12 @@ export interface RenderContext<P = any> {
 
 // --- Utilities ---
 
-/** Assert a condition. Throws on failure. */
+/** The SDK's own checks of itself. Not the `assert` a handler imports
+ *  (assert.ts), which has no message: what fails here is the
+ *  framework's, or a server that does not match it, and is read by
+ *  someone without this source beside them. */
 export function assert(condition: unknown, msg: string): asserts condition {
   if (!condition) throw new Error("assertion failed: " + msg);
-}
-
-/** Exhaustiveness check — call in switch default to get a compile error if a case is missing. */
-export function unreachable(x: never): never {
-  throw new Error("unreachable: " + x);
-}
-
-/** Format cents as a dollar string. */
-export function price(cents: number): string {
-  return "$" + (cents / 100).toFixed(2);
-}
-
-/** Truncate a hex UUID to first 8 chars for display. */
-export function shortId(id: string): string {
-  return id.slice(0, 8);
 }
 
 /** The phases a request runs: the keys of an action's entry in the

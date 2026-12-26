@@ -1,0 +1,3 @@
+# cargo's output when it is run here by hand; `zig build test-rust`
+# writes its own under .zig-cache/.
+/kissly/target/

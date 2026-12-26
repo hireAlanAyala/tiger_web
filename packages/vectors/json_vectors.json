@@ -1,0 +1,55 @@
+{
+  "description": "JSON documents, each read by the server where it is written: items_js and items_signals, a render's js and signals item (at most 16 deep, no control byte and no < anywhere); dispatch_body, a dispatch's body; worker_data, the data a worker's run names an action with (both RFC 8259, a lone surrogate's escape taken); json_check, that checker alone (4096 deep at most). true is taken. canonical: a string as an SDK writes it in an item. Written by src/framework/wire_vectors.zig.",
+  "documents": [
+    {"name": "an empty object", "hex": "7b7d", "text": "{}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "names to scalars", "hex": "7b2261223a312c2262223a2278222c2263223a747275652c2264223a66616c73657d", "text": "{\"a\":1,\"b\":\"x\",\"c\":true,\"d\":false}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a js item's two members", "hex": "7b22636f6465223a2266287629222c2276616c756573223a7b2276223a5b312c7b2277223a6e756c6c7d5d7d7d", "text": "{\"code\":\"f(v)\",\"values\":{\"v\":[1,{\"w\":null}]}}", "items_js": true, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a js item's members in the other order", "hex": "7b2276616c756573223a7b7d2c22636f6465223a22662829227d", "text": "{\"values\":{},\"code\":\"f()\"}", "items_js": true, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a js item with a third member", "hex": "7b22636f6465223a22662829222c2276616c756573223a7b7d2c2278223a317d", "text": "{\"code\":\"f()\",\"values\":{},\"x\":1}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a js item's code twice", "hex": "7b22636f6465223a22662829222c22636f6465223a22672829222c2276616c756573223a7b7d7d", "text": "{\"code\":\"f()\",\"code\":\"g()\",\"values\":{}}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a js item's code not a string", "hex": "7b22636f6465223a312c2276616c756573223a7b7d7d", "text": "{\"code\":1,\"values\":{}}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a js item's name written with an escape", "hex": "7b225c75303036336f6465223a22662829222c2276616c756573223a7b7d7d", "text": "{\"\\u0063ode\":\"f()\",\"values\":{}}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a name repeated", "hex": "7b2261223a312c2261223a327d", "text": "{\"a\":1,\"a\":2}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a null", "hex": "7b2261223a6e756c6c7d", "text": "{\"a\":null}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "an object inside", "hex": "7b2261223a7b2262223a317d7d", "text": "{\"a\":{\"b\":1}}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "an array", "hex": "5b312c2232222c5b335d5d", "text": "[1,\"2\",[3]]", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a string", "hex": "227465787422", "text": "\"text\"", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a number", "hex": "2d312e35652b33", "text": "-1.5e+3", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "null", "hex": "6e756c6c", "text": "null", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "white space around", "hex": "20090d0a7b2261223a317d0a", "text": " \t\r\n{\"a\":1}\n", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a < in a string", "hex": "7b2261223a223c623e227d", "text": "{\"a\":\"<b>\"}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a < escaped", "hex": "7b2261223a225c7530303363623e227d", "text": "{\"a\":\"\\u003cb>\"}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "U+2028 and U+2029 as they are", "hex": "7b2261223a22e280a8e280a9227d", "text": "{\"a\":\"  \"}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "DEL as it is", "hex": "7b2261223a227f227d", "text": "{\"a\":\"\"}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "DEL escaped", "hex": "7b2261223a225c7530303766227d", "text": "{\"a\":\"\\u007f\"}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a line feed in a string", "hex": "7b2261223a22610a62227d", "text": "{\"a\":\"a\nb\"}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "every escape", "hex": "7b2261223a225c225c5c5c2f5c625c665c6e5c725c745c7530306539227d", "text": "{\"a\":\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u00e9\"}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "an escape that is not one", "hex": "7b2261223a225c783431227d", "text": "{\"a\":\"\\x41\"}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "a surrogate pair escaped", "hex": "7b2261223a225c75643833645c7564653030227d", "text": "{\"a\":\"\\ud83d\\ude00\"}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a lone high surrogate escaped", "hex": "7b2261223a225c7564383364227d", "text": "{\"a\":\"\\ud83d\"}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a lone low surrogate escaped", "hex": "7b2261223a225c7564653030227d", "text": "{\"a\":\"\\ude00\"}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "UTF-8 that is not", "hex": "7b2261223a22ff227d", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "a byte order mark before it", "hex": "efbbbf7b7d", "text": "﻿{}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "negative zero and an exponent past a float", "hex": "7b2261223a2d302c2262223a31653430307d", "text": "{\"a\":-0,\"b\":1e400}", "items_js": false, "items_signals": true, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "a leading zero", "hex": "7b2261223a30317d", "text": "{\"a\":01}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "a point with no digit after it", "hex": "7b2261223a312e7d", "text": "{\"a\":1.}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "a point with no digit before it", "hex": "7b2261223a2e357d", "text": "{\"a\":.5}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "NaN", "hex": "7b2261223a4e614e7d", "text": "{\"a\":NaN}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "a comma after the last", "hex": "7b2261223a312c7d", "text": "{\"a\":1,}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "single quotes", "hex": "7b2761273a317d", "text": "{'a':1}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "two documents", "hex": "7b7d7b7d", "text": "{}{}", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "nothing", "hex": "", "text": "", "items_js": false, "items_signals": false, "dispatch_body": false, "worker_data": false, "json_check": false},
+    {"name": "nested 16 deep, the most for an item", "hex": "7b22636f6465223a22222c2276616c756573223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d", "text": "{\"code\":\"\",\"values\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}", "items_js": true, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "nested 17 deep", "hex": "7b22636f6465223a22222c2276616c756573223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b2261223a7b7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d7d", "text": "{\"code\":\"\",\"values\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{}}}}}}}}}}}}}}}}}", "items_js": false, "items_signals": false, "dispatch_body": true, "worker_data": true, "json_check": true},
+    {"name": "arrays nested 4096 deep", "repeat": {"open": "[", "close": "]", "times": 4096}, "json_check": true},
+    {"name": "arrays nested 4097 deep", "repeat": {"open": "[", "close": "]", "times": 4097}, "json_check": false}
+  ],
+  "canonical": [
+    {"name": "plain", "string": "Saved", "written": "\"Saved\""},
+    {"name": "a quote and a backslash", "string": "a\"b\\c", "written": "\"a\\\"b\\\\c\""},
+    {"name": "control bytes by name, the rest as \\u00XX", "string": "\b\f\n\r\t\u0000\u001f", "written": "\"\\b\\f\\n\\r\\t\\u0000\\u001f\""},
+    {"name": "a < and a closing script", "string": "</script><!--", "written": "\"\\u003c/script>\\u003c!--\""},
+    {"name": "U+2028, U+2029 and DEL", "string": "  ", "written": "\"\\u2028\\u2029\\u007f\""},
+    {"name": "other text as it is", "string": "café 😀 / >", "written": "\"café 😀 / >\""}
+  ]
+}

@@ -64,7 +64,8 @@ export class RunScope {
   /** False once the worker's function has settled. */
   open = true;
   call: OperationCall | null = null;
-  /** Set by a refused call; the run fails with it whatever it catches. */
+  /** Set by the first refused call or failed assertion; the run fails
+   *  with it whatever it catches. */
   refused: Error | null = null;
 
   constructor(
@@ -99,9 +100,9 @@ const open = (open_holder[open_key] ??= { scope: null });
  * Run the worker `fn` in `scope`, for the worker host. Resolves when
  * the run is over and named what `scope.call` holds (or nothing).
  * Rejects with what `fn` threw; with the refusal of a call that broke a
- * rule, whatever `fn` did after it; or when `fn` returned a value: a
- * worker returns nothing, and a worker written to return its result
- * must fail, not do nothing. The scope is closed when `fn` settles, so
+ * rule or of a failed assertion, whatever `fn` did after it; or when
+ * `fn` returned a value: a worker returns nothing, and a worker written
+ * to return its result must fail, not do nothing. The scope is closed when `fn` settles, so
  * a call that comes later (from a callback it left behind) is refused.
  */
 export async function runWorker<C, D>(
@@ -134,6 +135,21 @@ export async function runWorker<C, D>(
   // Set by the function's calls, which the checker cannot see.
   const named = scope.call as OperationCall | null;
   assert(named === null || named.operation !== 0, "a call names an action");
+}
+
+/**
+ * Keep `error` as the failure of the worker's run it happened in, unless
+ * the run has one: `runWorker` throws the first again, whatever the
+ * function does with it. For a failed assertion (assert.ts). The run is
+ * found as a call's is (`call`, below): by its scope, or, for a callback
+ * that lost its scope, as the one run that is open. A callback that
+ * outlives its run fails nothing but itself. False when there is no run.
+ */
+export function runFail(error: Error): boolean {
+  const scope = scopes.getStore() ?? open.scope;
+  if (scope === null || !scope.open) return false;
+  if (scope.refused === null) scope.refused = error;
+  return true;
 }
 
 const encoder = new TextEncoder();

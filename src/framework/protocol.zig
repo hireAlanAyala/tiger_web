@@ -1813,10 +1813,16 @@ test "cross-language primitives vector: type tags, constants, CRC spec, as commi
     ) catch unreachable;
     w.writeAll("  },\n") catch unreachable;
 
-    // Endianness.
+    // Byte order, in short. Every field's own is generated from the
+    // frames themselves (`frames.json`, "byte_order", written by
+    // `wire_vectors.zig`), which is the one to read field by field.
     w.writeAll("  \"endianness\": {\n") catch unreachable;
-    w.writeAll("    \"lengths_and_ids\": \"big-endian\",\n") catch unreachable;
-    w.writeAll("    \"row_data_integers\": \"little-endian\",\n") catch unreachable;
+    w.writeAll("    \"per_field\": \"frames.json, byte_order\",\n") catch unreachable;
+    w.writeAll("    \"lengths_counts_request_ids_operations_times\": \"big-endian\",\n") catch
+        unreachable;
+    w.writeAll("    \"ids_of_16_bytes\": \"little-endian\",\n") catch unreachable;
+    w.writeAll("    \"ready_fingerprint_and_digest\": \"big-endian\",\n") catch unreachable;
+    w.writeAll("    \"value_integers_and_floats\": \"little-endian\",\n") catch unreachable;
     w.writeAll("    \"shm_header_fields\": \"little-endian\"\n") catch unreachable;
     w.writeAll("  },\n") catch unreachable;
 
@@ -2161,165 +2167,6 @@ test "READY frame rejects wrong tag" {
 
 test "READY frame rejects empty" {
     try std.testing.expect(parse_ready_frame(&[_]u8{}) == null);
-}
-
-test "cross-language CALL/RESULT vector: the committed file, for the TS reader" {
-    // Write known CALL/RESULT/QUERY/QUERY_RESULT frames to a file.
-    // The TS test reads the same file and verifies agreement.
-    //
-    // Layout: [u8 frame_count][frames: { u32 BE frame_len, frame_bytes }]
-    //
-    // Frame 0: CALL — request_id=1, name="prefetch", args=[op=0x0114 BE, id=0x01..0x10]
-    // Frame 1: RESULT — request_id=1, flag=success, data=[status_len=2, "ok", write_count=0]
-    // Frame 2: QUERY — request_id=1, query_id=7, sql="SELECT id FROM products WHERE id = ?1",
-    //          mode=query, param_count=1, param=[text, "test_value"]
-    // Frame 3: QUERY_RESULT — request_id=1, query_id=7,
-    //          row_set=[1 col "id" integer, 1 row, value=42]
-    // Frame 4: CALL — handle_render as the server builds it after two
-    //          trips: request_id=2, now_ms=1_765_000_000_123, seed
-    //          0x41..0x60, op=0x0114, id=0x01..0x10, no route section,
-    //          body="{}", no row sets
-
-    var file_buf: [4096]u8 = undefined;
-    var fpos: usize = 0;
-
-    // Frame count.
-    file_buf[fpos] = 5;
-    fpos += 1;
-
-    // Frame 0: CALL
-    {
-        var buf: [256]u8 = undefined;
-        var args: [18]u8 = undefined;
-        // An operation above 255, so that a reader of one byte fails.
-        std.mem.writeInt(OperationValue, args[0..2], 0x0114, .big);
-        var i: usize = 0;
-        while (i < 16) : (i += 1) {
-            args[2 + i] = @intCast(i + 1); // id bytes 0x01..0x10
-        }
-        const len = build_call(&buf, 1, "prefetch", &args) orelse unreachable;
-        std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
-        fpos += 4;
-        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
-        fpos += len;
-    }
-
-    // Frame 1: RESULT
-    {
-        var buf: [256]u8 = undefined;
-        buf[0] = @intFromEnum(CallTag.result);
-        std.mem.writeInt(u64, buf[1..9], 1, .big); // request_id (8 bytes)
-        buf[9] = @intFromEnum(ResultFlag.success); // flag
-        // data: [status_len: u16 BE][status_str][write_count: u8]
-        std.mem.writeInt(u16, buf[10..12], 2, .big); // status_len = 2
-        buf[12] = 'o';
-        buf[13] = 'k';
-        buf[14] = 0; // write_count = 0
-        const len: usize = 15;
-        std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
-        fpos += 4;
-        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
-        fpos += len;
-    }
-
-    // Frame 2: QUERY
-    {
-        var buf: [256]u8 = undefined;
-        buf[0] = @intFromEnum(CallTag.query);
-        std.mem.writeInt(u64, buf[1..9], 1, .big); // request_id (8 bytes)
-        std.mem.writeInt(u16, buf[9..11], 7, .big); // query_id
-        const sql = "SELECT id FROM products WHERE id = ?1";
-        std.mem.writeInt(u16, buf[11..13], @intCast(sql.len), .big);
-        stdx.copy_disjoint(.exact, u8, buf[13..][0..sql.len], sql);
-        var pos: usize = 13 + sql.len;
-        buf[pos] = @intFromEnum(QueryMode.query); // mode
-        pos += 1;
-        buf[pos] = 1; // param_count
-        pos += 1;
-        // param: text "test_value"
-        buf[pos] = @intFromEnum(TypeTag.text);
-        pos += 1;
-        const pval = "test_value";
-        std.mem.writeInt(u16, buf[pos..][0..2], @intCast(pval.len), .big);
-        pos += 2;
-        stdx.copy_disjoint(.exact, u8, buf[pos..][0..pval.len], pval);
-        pos += pval.len;
-
-        std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(pos), .big);
-        fpos += 4;
-        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..pos], buf[0..pos]);
-        fpos += pos;
-    }
-
-    // Frame 3: QUERY_RESULT
-    {
-        var buf: [256]u8 = undefined;
-        buf[0] = @intFromEnum(CallTag.query_result);
-        std.mem.writeInt(u64, buf[1..9], 1, .big); // request_id (8 bytes)
-        std.mem.writeInt(u16, buf[9..11], 7, .big); // query_id
-        // row_set: 1 column "id" integer, 1 row, value=42
-        const header_end: usize = 11;
-        var pos: usize = header_end;
-        const columns = [_]Column{.{ .name = "id" }};
-
-        // Build the row set in a separate buffer to keep offset math simple.
-        var rs_buf: [128]u8 = undefined;
-        var rs_pos = write_row_set_header(&rs_buf, &columns) orelse unreachable;
-        rs_pos = write_row_count(&rs_buf, rs_pos, 1) orelse unreachable;
-        rs_pos = write_value(&rs_buf, rs_pos, .{ .integer = 42 }) orelse unreachable;
-
-        stdx.copy_disjoint(.exact, u8, buf[pos..][0..rs_pos], rs_buf[0..rs_pos]);
-        pos += rs_pos;
-
-        std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(pos), .big);
-        fpos += 4;
-        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..pos], buf[0..pos]);
-        fpos += pos;
-    }
-
-    // Frame 4: handle_render CALL, from the server's own builder.
-    {
-        const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(
-            @import("http.zig").body_max,
-        );
-        const buf = std.testing.allocator.alloc(u8, frame_max) catch unreachable;
-        defer std.testing.allocator.free(buf);
-
-        var id: u128 = 0;
-        for (0..16) |i| id |= @as(u128, i + 1) << @intCast(8 * i); // LE bytes 0x01..0x10
-        // Who is asking: LE bytes 0x21..0x30 and 0x31..0x40.
-        var visitor: u128 = 0;
-        var user: u128 = 0;
-        for (0..16) |i| visitor |= @as(u128, i + 0x21) << @intCast(8 * i);
-        for (0..16) |i| user |= @as(u128, i + 0x31) << @intCast(8 * i);
-        // The seed: bytes 0x41..0x60.
-        var seed: handler_random.Seed = undefined;
-        for (&seed, 0..) |*byte, i| byte.* = @intCast(i + 0x41);
-        // The order of dispatch: page LE bytes 0x61..0x70, order 0x71727374.
-        var page: u128 = 0;
-        for (0..16) |i| page |= @as(u128, i + 0x61) << @intCast(8 * i);
-        const len = HandleRender.build_frame(buf, 2, &.{
-            .context = .{
-                .now_ms = 1_765_000_000_123,
-                .visitor = visitor,
-                .user = user,
-                .seed = seed,
-                .dispatch = .{ .page = page, .order = 0x7172_7374 },
-            },
-            .operation = 0x0114,
-            .id = id,
-            .route = null,
-            .body = "{}",
-            .rows_data = "",
-            .row_set_count = 0,
-        });
-        std.mem.writeInt(u32, file_buf[fpos..][0..4], @intCast(len), .big);
-        fpos += 4;
-        stdx.copy_disjoint(.exact, u8, file_buf[fpos..][0..len], buf[0..len]);
-        fpos += len;
-    }
-
-    try @import("vectors.zig").check("packages/vectors/frames.bin", .binary, file_buf[0..fpos]);
 }
 
 /// A row of `packages/vectors/worker_result_vectors.json`: a worker's

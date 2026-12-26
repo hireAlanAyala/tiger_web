@@ -246,15 +246,30 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const products = ctx.prefetched.products as Array<any>;
   // `route` made one line per product, and an id is a product's key:
   // at most one row each.
-  assert(products.length <= items.length, "at most one row per product asked for");
+  assert(products.length <= items.length);
   ...
 }
 ```
 
 A failed assertion throws. The request fails as any handler that throws
-does: nothing saved, the failure page, and a record whose text is
-`[handle] .create_order: assertion failed: at most one row per product
-asked for`. Replay throws it again, with the stack.
+does: nothing saved, the failure page, and a record whose text names the
+line, `[handle] .create_order: assertion failed (at handle
+(/app/src/create_order.ts:79:3))`. Replay throws it again, with the
+stack.
+
+It cannot be caught away: a handler that catches a failed assertion and
+goes on still fails with it. So does a worker, whose failure action then
+runs with `"threw"`.
+
+The condition is `true` or `false`. A length, a row or a promise is a
+type error, and fails when the code runs too: write
+`assert(rows.length > 0)`, `assert(order !== null)`.
+
+There is no message to write, as in TigerBeetle, for the same reasons.
+A failed assertion is read by whoever has the code: the line says what
+was expected, and a string beside it can come to say something else. Why
+it holds is a comment above it. To know which part failed, write two:
+`assert(a); assert(b);`, not `assert(a && b);`.
 
 What it can see: the rows as `prefetch` read them, before this
 handler's writes. They are current: the server runs one request that
@@ -310,6 +325,54 @@ after a `db.execute` or a `worker.` call
 (`write_before_refusal`). When the writes are meant to stay (a failed
 sign-in that counts the attempt), say so on that return:
 `return { status: "invalid_password", keep: true };`.
+
+## A status, and the render that shows it
+
+A status is a word of your own for what became of the action
+(`"sold_out"`). Nothing declares it: the handle's returns are the list.
+The build holds the render to that list, both ways: the render has a
+branch for every status its handle returns (`render_status_missing`),
+and tests for none its handle does not return
+(`render_status_unreturned`), so a misspelled or a left-over branch
+stops the build.
+
+What counts is a test of `ctx.status` itself, in the render function:
+
+```ts
+export function render(ctx: RenderContext, page: Page): void {
+  switch (ctx.status) {
+    case "ok": page.html("<p>Ordered</p>"); return;
+    case "sold_out": page.html("<p>Sold out</p>"); return;
+  }
+  throw new Error("unreachable: " + ctx.status);
+}
+```
+
+`if (ctx.status === "ok")` and `ctx.status === "ok" ? a : b` count as
+well. These do not cover a status, because they do not say which one
+they are for, or the build cannot see that it is the status they test:
+
+| Written | Write instead |
+|---|---|
+| `const { status } = ctx; switch (status)` | `switch (ctx.status)` |
+| `default:`, or a last `else` | a `case` for each status it stood for |
+| `if (ctx.status !== "ok")` | `if (ctx.status === "sold_out")`, for each |
+| `page.html(message(ctx))`, the test inside `message`, or in an arrow function | the test in the render, which gives `message` what it needs |
+
+A handle that returns one status needs no test of it. A handle with no
+function returns `"ok"`.
+
+**A status is not an HTTP status.** Every page an action answers with is
+sent as HTTP 200, whatever its status; `"not_found"` is not a 404. The
+status is for your render, and for the logs. To tell the browser what
+happened, write it on the page.
+
+**`"ok"` after a dispatch means the work was accepted, not done.** When
+the handle asked for a worker (`worker.charge_payment(...)`), `"ok"`
+says that its writes and the request for the worker were saved together.
+The worker has not run yet, and may fail. So the page says "Payment is
+being taken", not "Paid"; the action the worker names records what came
+of it ([workers](workers.md)).
 
 ## A write that depends on the current value: write it relative
 

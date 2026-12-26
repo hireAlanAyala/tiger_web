@@ -136,8 +136,8 @@ is enforced; the build is first wherever the build can know.
 | A handle returns something that is not a literal status | accepted; the build guesses | build error `status_not_literal` |
 | A handle with a path that returns nothing | taken as `ok`, writes commit | build error `handle_return_missing` when the function has no `return` at all or ends without one; at run time a missing or empty status fails the operation and commits nothing (built 2026-12-25) |
 | A handle returns a status the build never collected | logged, relabelled `storage_error`, render already ran | the operation fails before its render; nothing commits; the failure record's cause is `status_unknown` (built 2026-12-25) |
-| A render names a status its handle never returns | passes | build error `render_status_unreturned`, pointing at the case |
-| A render "covers" a status by any `=== "x"` or a comment | passes | covering is a comparison with `ctx.status` (a `case` of a `switch (ctx.status)` or `ctx.status === "x"`), comments not read; `render_status_missing` points at the render and shows the return it does not cover as the second place |
+| A render names a status its handle never returns | passes | build error `render_status_unreturned`, pointing at the case (built 2026-12-25) |
+| A render "covers" a status by any `=== "x"` or a comment | passes | covering is a comparison with `ctx.status` (a `case` of a `switch (ctx.status)` or `ctx.status === "x"`), comments not read; `render_status_missing` points at the render and shows the return it does not cover as the second place (built 2026-12-25) |
 | `db.query` matches several rows | keeps the first | the server asks for two rows; a second fails the request, cause `query_several_rows`, the SQL in the record (built 2026-12-25) |
 | `db.queryAll` without a limit | accepted | build error `list_without_limit`; the limit is a number written in the SQL |
 | SQL built at run time, in prefetch or handle | accepted | build error `sql_not_literal`: the first argument of `db.query`, `db.queryAll` and `db.execute` is a string literal, or a template with no `${}` |

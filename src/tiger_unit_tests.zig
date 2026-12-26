@@ -51,6 +51,8 @@ comptime {
     _ = @import("annotation_body_checks.zig");
     _ = @import("annotation_handle_checks.zig");
     _ = @import("annotation_handle_checks_test.zig");
+    _ = @import("annotation_render_checks.zig");
+    _ = @import("annotation_render_checks_test.zig");
     _ = @import("annotation_handle_end.zig");
     _ = @import("annotation_get_writes.zig");
     _ = @import("annotation_statuses.zig");
@@ -135,6 +137,8 @@ comptime {
     _ = @import("framework/sidecar_dispatch.zig");
     _ = @import("framework/sse.zig");
     _ = @import("framework/kissly.zig");
+    _ = @import("framework/wire_vectors.zig");
+    _ = @import("framework/rust_constants.zig");
     _ = @import("framework/files.zig");
     _ = @import("framework/testing/paths.zig");
     _ = @import("framework/time.zig");
@@ -308,6 +312,7 @@ const excluded_files = [_][]const u8{
     "src/project_tests_dev_refusal.zig",
     "src/project_tests_first_app.zig",
     "src/project_tests_load_failure.zig",
+    "src/project_tests_assert.zig",
     // Build-script entry points.
     "build.zig",
     // stdx — wired as a module via build.zig's addImport("stdx").
