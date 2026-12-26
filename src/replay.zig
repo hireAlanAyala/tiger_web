@@ -99,7 +99,10 @@ const QueryArgs = struct {
     sql: []const u8,
 };
 
+pub const panic = @import("framework/panic.zig").panic;
+
 pub fn main() !void {
+    @import("framework/panic.zig").faults_install();
     var args = std.process.args();
     const cli = stdx.flags(&args, CliArgs);
 

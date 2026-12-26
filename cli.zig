@@ -76,7 +76,10 @@ fn color(code: []const u8) []const u8 {
     return if (use_color) code else "";
 }
 
+pub const panic = @import("src/framework/panic.zig").panic;
+
 pub fn main() !u8 {
+    @import("src/framework/panic.zig").faults_install();
     init_color();
 
     var gpa_allocator = std.heap.GeneralPurposeAllocator(.{}){};

@@ -1015,3 +1015,44 @@ test "start: --trace and --trace-max are given together, with a bound that holds
         try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(db_file, .{}));
     }
 }
+
+test "start: a server that faults stops, says where, and lets go of its database" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    const db_file = "./.zig-cache/tmp/tiger-web-int-fault.db";
+    defer inline for (.{ "", "-wal", "-shm", ".wal", ".failures" }) |suffix| {
+        std.fs.cwd().deleteFile(db_file ++ suffix) catch {};
+    };
+
+    // Twice on one database: the second start is given the lock.
+    for (0..2) |_| {
+        var server = std.process.Child.init(
+            &.{ tiger_web, "start", "--port=0", "--db=" ++ db_file },
+            std.testing.allocator,
+        );
+        server.stdout_behavior = .Pipe;
+        server.stderr_behavior = .Pipe;
+        try server.spawn();
+        errdefer _ = server.kill() catch {};
+
+        var port: [6]u8 = undefined;
+        try std.testing.expect(try server.stdout.?.read(&port) > 0);
+
+        try std.posix.kill(server.id, std.posix.SIG.SEGV);
+        // Until it closes its standard error, which its end does. One
+        // that wrote without end is over the most that is read.
+        const said = try server.stderr.?.readToEndAlloc(std.testing.allocator, 64 * 1024);
+        defer std.testing.allocator.free(said);
+
+        const term = try server.wait();
+        errdefer std.debug.print("{}: {s}\n", .{ term, said });
+        try std.testing.expectEqual(std.process.Child.Term{ .Signal = std.posix.SIG.ABRT }, term);
+        // `panic.zig`'s words, not those of Zig's own handler.
+        try std.testing.expect(std.mem.indexOf(u8, said, ": segmentation fault at") != null);
+        try std.testing.expect(std.mem.indexOf(u8, said, " in server_run (") != null);
+    }
+}

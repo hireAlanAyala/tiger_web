@@ -129,6 +129,27 @@ the same, nothing of it saved:
 Nothing of the request was saved. Which rules belong in your schema,
 and which in your handlers: [Where a rule goes](where-a-rule-goes.md).
 
+### When the server itself stops
+
+A bug in the server, or a Zig handler that panics, ends the server: it
+goes no further with a state it cannot trust. What a transaction had
+committed is saved; the one it was in is not. Its last words are on its
+standard error, not in the failure record:
+
+```
+thread 7139 panic: reached unreachable code
+stack: 0x12cac64 0x13081cc 0x1258880 ...
+src/app.zig:528:54: 0x13081cb in commit_dispatch (tiger-web)
+...
+```
+
+Keep them: they are what a report needs. It ends within 5 seconds, by
+SIGABRT, even when nobody reads what it writes; on a slow machine the end
+of the lines may be cut, and the addresses after `stack:` never are. Until
+then it holds its port and its database, so run it under something that
+starts it again when it has ended (systemd's `Restart=always`, a
+container's restart policy).
+
 ## The failure record: `tiger-web failures`
 
 The server also keeps each failure in a file beside the database,

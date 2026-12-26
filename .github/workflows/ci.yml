@@ -102,6 +102,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.site_only != 'true'
     runs-on: ubuntu-24.04-arm
+    # It takes 17. A test that panics here in a binary with Zig's own
+    # handler can go on writing its trace (src/framework/panic.zig),
+    # which held this job for hours.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - run: sh zig/download.sh
@@ -113,6 +117,8 @@ jobs:
       # bits of mmap randomness, which arm64 runners may have.
       - run: sudo sysctl -w vm.mmap_rnd_bits=28
       - run: ./zig/zig build ci -- test
+      # The server itself: that it starts, answers, and stops at a fault.
+      - run: ./zig/zig build test-integration
       # Rule H on aarch64 (src/scripts/handoff_checks.sh): the hand-off
       # as threads, natively and under ThreadSanitizer, the native poll's
       # own, its read-only map, and every sequentially consistent load

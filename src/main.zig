@@ -21,6 +21,7 @@ const constants = @import("framework/constants.zig");
 const failure_record = @import("framework/failure_record.zig");
 const failure_page = @import("framework/failure_page.zig");
 const database_lock = @import("framework/database_lock.zig");
+const panic_bounded = @import("framework/panic.zig");
 const framework_files = @import("framework/files.zig");
 const migrations = @import("framework/migrations.zig");
 const protocol = @import("framework/protocol.zig");
@@ -66,6 +67,9 @@ pub fn log_runtime(
     }
 }
 
+/// A panic or a fault stops the server, whatever its trace meets.
+pub const panic = panic_bounded.panic;
+
 pub const std_options: std.Options = .{
     .log_level = .debug,
     .logFn = log_runtime,
@@ -76,6 +80,7 @@ pub const std_options: std.Options = .{
 var gpa: std.heap.GeneralPurposeAllocator(.{}) = .{};
 
 pub fn main() !void {
+    panic_bounded.faults_install();
     var args = std.process.args();
     const cmd = stdx.flags(&args, Command);
     switch (cmd) {

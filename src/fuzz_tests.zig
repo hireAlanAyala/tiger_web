@@ -155,7 +155,11 @@ const CLIArgs = struct {
     seed: ?u64 = null,
 };
 
+/// A fuzzer that finds something stops, on aarch64 too.
+pub const panic = @import("framework/panic.zig").panic;
+
 pub fn main() !void {
+    @import("framework/panic.zig").faults_install();
     fuzz.limit_ram();
 
     var gpa_allocator: std.heap.GeneralPurposeAllocator(.{}) = .{};
