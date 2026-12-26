@@ -381,6 +381,10 @@ pub fn build(b: *std.Build) void {
             "test-project",
             "Scaffold a project with the CLI and run it end to end",
         ),
+        .test_production = b.step(
+            "test-production",
+            "Compare the simulated server with the production server on the same requests",
+        ),
         .test_adapter = b.step("test-adapter", "Run TypeScript cross-language tests"),
         .test_rust = b.step(
             "test-rust",
@@ -551,10 +555,12 @@ pub fn build(b: *std.Build) void {
     build_project_tests(b, .{
         .install = steps.install,
         .test_project = steps.test_project,
+        .test_production = steps.test_production,
     }, .{
         .target = target,
         .optimize = optimize,
         .stdx_module = stdx_module,
+        .build_options = project_options,
     });
     build_adapter_tests(b, .{
         .test_adapter = steps.test_adapter,
@@ -970,11 +976,13 @@ fn build_project_tests(
     steps: struct {
         install: *std.Build.Step,
         test_project: *std.Build.Step,
+        test_production: *std.Build.Step,
     },
     options: struct {
         target: std.Build.ResolvedTarget,
         optimize: std.builtin.OptimizeMode,
         stdx_module: *std.Build.Module,
+        build_options: *std.Build.Step.Options,
     },
 ) void {
     const project_tests_options = b.addOptions();
@@ -1001,6 +1009,30 @@ fn build_project_tests(
     run_project_tests.step.dependOn(steps.install);
 
     steps.test_project.dependOn(&run_project_tests.step);
+
+    // Whether the simulated server does what the production server does
+    // (`src/sim_production.zig`): a binary of its own, because a server
+    // is compiled into it, with the example's project and the options
+    // the CLI builds its server with. Before the others, not beside
+    // them: it takes seconds, and needs a machine that answers.
+    const production = b.addTest(.{
+        .name = "test-production",
+        .root_source_file = b.path("src/sim_production.zig"),
+        .target = options.target,
+        .optimize = options.optimize,
+        .filters = &.{"production and simulation"},
+    });
+    production.root_module.addImport("stdx", options.stdx_module);
+    production.root_module.addOptions("test_options", project_tests_options);
+    production.root_module.addOptions("build_options", options.build_options);
+    build_project.project_add(b, production, options.stdx_module, b.path(project_example));
+    link_sqlite(production);
+    const run_production = b.addRunArtifact(production);
+    run_production.has_side_effects = true;
+    run_production.setCwd(b.path("."));
+    run_production.step.dependOn(steps.install);
+    run_project_tests.step.dependOn(&run_production.step);
+    steps.test_production.dependOn(&run_production.step);
 }
 
 /// Where the CLI is installed: `zig-out/dist/tiger-web`. It is the

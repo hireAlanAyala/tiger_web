@@ -829,7 +829,7 @@ fn refusal(record: *const Replayed, project: Project) ?Unreplayable {
 
 /// The handlers' process: started with two pipes, the CALLs in on its
 /// standard input, the answers out on a descriptor of their own.
-const HandlersProcess = struct {
+pub const HandlersProcess = struct {
     allocator: std.mem.Allocator,
     child: std.process.Child,
     answers: std.fs.File,
@@ -854,7 +854,7 @@ const HandlersProcess = struct {
         late,
     };
 
-    fn start(
+    pub fn start(
         allocator: std.mem.Allocator,
         handlers: []const u8,
         output: Output,
@@ -913,7 +913,7 @@ const HandlersProcess = struct {
     /// would hold the wait forever, and nothing it started is left. The
     /// group is waited for whole, not its leader alone (`group_reap`):
     /// when this returns, none of its processes is still ending.
-    fn end(process: *HandlersProcess) !std.process.Child.Term {
+    pub fn end(process: *HandlersProcess) !std.process.Child.Term {
         const leader = process.child.id;
         if (process.output == .held_back) group_kill(leader);
         process.allocator.destroy(process.frame);
@@ -1018,7 +1018,7 @@ const HandlersProcess = struct {
     /// The CALL written to the process's input, by `deadline` when one
     /// is given (held back: the input does not block, and a CALL is
     /// larger than a pipe holds).
-    fn call_send(
+    pub fn call_send(
         process: *HandlersProcess,
         call: []const u8,
         deadline: ?*Deadline,
@@ -1049,7 +1049,7 @@ const HandlersProcess = struct {
     }
 
     /// The next frame, by `deadline` when one is given.
-    fn frame_receive(process: *HandlersProcess, deadline: ?*Deadline) !Received {
+    pub fn frame_receive(process: *HandlersProcess, deadline: ?*Deadline) !Received {
         var length: [4]u8 = undefined;
         switch (try process.bytes_receive(&length, deadline)) {
             .received => {},
@@ -1089,11 +1089,11 @@ const HandlersProcess = struct {
 
 /// When a CALL's turn in `--all` ends (`all_call_timeout_ms`), on the
 /// monotonic clock.
-const Deadline = struct {
+pub const Deadline = struct {
     timer: std.time.Timer,
     timeout_ms: u32,
 
-    fn start(timeout_ms: u32) !Deadline {
+    pub fn start(timeout_ms: u32) !Deadline {
         assert(timeout_ms > 0);
         return .{ .timer = try std.time.Timer.start(), .timeout_ms = timeout_ms };
     }
