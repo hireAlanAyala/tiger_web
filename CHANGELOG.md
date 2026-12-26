@@ -6,7 +6,9 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
-- A request that is too large is answered. Before, a body over the project's `body_max`, or an
+- [#127](https://github.com/hireAlanAyala/tiger_web/pull/127)
+
+  A request that is too large is answered. Before, a body over the project's `body_max`, or an
   address and headers over 8,192 bytes, had its connection closed with no answer: the person saw
   the browser's own error, and the log said only `invalid HTTP request`.
 
