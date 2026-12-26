@@ -13,7 +13,9 @@
 #   4. cargo test: the unit tests, the vector tests (tests/vectors.rs,
 #      tests/json_vectors.rs, tests/frame_vectors.rs and
 #      tests/value_vectors.rs, against packages/vectors/), html!'s
-#      (tests/html.rs), the fuzzers (tests/json_fuzz.rs and
+#      (tests/html.rs), the loop's (tests/dispatch.rs and
+#      tests/worker_host.rs, over the project in tests/project/, some in
+#      child processes of their own binary), the fuzzers (tests/json_fuzz.rs and
 #      tests/boundary_fuzz.rs, their seeds fixed), what each phase may
 #      not touch (tests/compile_fail.rs, which compiles tests/compile/
 #      with the same rustc) and the doc tests, the compile-fail ones
