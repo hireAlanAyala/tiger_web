@@ -1,25 +1,33 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
+import { control_characters, inventory_max, name_length_max, price_cents_max } from "./limits.js";
 
 // [route] .create_product
 // match POST /products
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
+  if (parsed === null) return null;
   const name = parsed.name;
   if (typeof name !== "string" || name.length === 0) return null;
+  if (name.length > name_length_max) return null;
+  const description = String(parsed.description || "");
+  if (control_characters.test(name) || control_characters.test(description)) return null;
   // The client names it: 32 lowercase hex digits (create_order.ts).
   const id = String(parsed.id || "");
   if (!/^[0-9a-f]{32}$/.test(id)) return null;
   // A price and a stock are whole numbers, never below zero: one that is
-  // not, or is not sent, is no product, and is refused here. The schema refuses them
-  // too (`product_price_not_negative`), as the backstop.
+  // not, or is not sent, is no product, and is refused here. The schema
+  // refuses one below zero too (`product_price_not_negative`), as the
+  // backstop.
   const { price_cents, inventory } = parsed;
   if (!Number.isSafeInteger(price_cents) || price_cents < 0) return null;
+  if (price_cents > price_cents_max) return null;
   if (!Number.isSafeInteger(inventory) || inventory < 0) return null;
+  if (inventory > inventory_max) return null;
   return {
     id,
     data: {
       id, name,
-      description: String(parsed.description || ""),
+      description,
       price_cents,
       inventory,
     },

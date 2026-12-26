@@ -47,6 +47,13 @@ CREATE TABLE collection_members (
     PRIMARY KEY (collection_id, product_id)
 );
 
+-- How an order's status and its payment go together is the handlers' to
+-- hold (cancel_order.ts, complete_order.ts, retry_payment.ts): only a
+-- paid order is confirmed, and none is cancelled or fails once it is, or
+-- may be, charged. No CHECK says so, because a shop that ran before
+-- those rules may hold orders that break them, and nothing makes such a
+-- row right: marking it paid, or not confirmed, would be a lie, and a
+-- CHECK would stop the server from starting on it.
 CREATE TABLE orders (
     id BLOB(16) PRIMARY KEY,
     total_cents INTEGER NOT NULL
@@ -109,7 +116,11 @@ CREATE TABLE order_items (
 CREATE TABLE login_codes (
     email TEXT NOT NULL PRIMARY KEY,
     code TEXT NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    -- A code is ended by its fifth wrong guess (verify_login_code.ts);
+    -- a new code counts from none (request_login_code.ts).
+    wrong_guesses INTEGER NOT NULL DEFAULT 0
+        CONSTRAINT login_code_guesses_bounded CHECK (wrong_guesses BETWEEN 0 AND 5)
 );
 
 -- One account per email: UNIQUE.

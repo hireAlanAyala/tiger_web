@@ -16,6 +16,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 // [handle] .remove_collection_member
 export function handle(ctx: HandleContext, db: WriteDb): string {
   if (!ctx.prefetched.collection) return "not_found";
+  if (!ctx.prefetched.collection.active) return "not_found";
   db.execute(
     "UPDATE collection_members SET removed = 1 WHERE collection_id = ?1 AND product_id = ?2 AND removed = 0",
     ctx.id, ctx.data.product_id,

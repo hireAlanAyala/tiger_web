@@ -1,11 +1,14 @@
 import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleContext, WriteDb, RenderContext, Page } from "tigerweb-node";
+import { control_characters, name_length_max } from "./limits.js";
 
 // [route] .create_collection
 // match POST /collections
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
+  if (parsed === null) return null;
   const name = parsed.name;
   if (typeof name !== "string" || name.length === 0) return null;
+  if (name.length > name_length_max || control_characters.test(name)) return null;
   // The client names it: 32 lowercase hex digits (create_order.ts).
   const id = String(parsed.id || "");
   if (!/^[0-9a-f]{32}$/.test(id)) return null;

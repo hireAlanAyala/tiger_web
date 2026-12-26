@@ -2100,10 +2100,11 @@ test would have to exclude it, or would correctly report it.
   - Lists: Zig reads 18 rows (`list_max`) and pages with a cursor;
     TypeScript reads 50 and has no cursor.
   - `complete_order`: Zig has an `order_expired` status (an order past
-    its `timeout_at`) and restores inventory; TypeScript has neither
-    (a TODO in its handle).
-  - `cancel_order`: Zig gives the order's items back to inventory;
-    TypeScript only sets the status.
+    its `timeout_at`), and TypeScript none. Both restore inventory
+    (TypeScript since 2026-12-26, which also holds an order's end to
+    its payment).
+  - `cancel_order`: both give the order's items back to inventory
+    (TypeScript since 2026-12-26).
   - `create_order`: Zig's route refuses more than 20 items
     (`order_items_max`) or a product listed twice; TypeScript's checks
     only that `items` is a non-empty array. Zig writes `timeout_at` as

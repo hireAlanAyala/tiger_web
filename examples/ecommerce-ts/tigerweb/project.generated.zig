@@ -177,11 +177,19 @@ pub const Status = enum(u8) {
     insufficient_inventory = 4,
     invalid_code = 5,
     not_found = 6,
-    not_retryable = 7,
-    not_signed_in = 8,
-    order_not_pending = 9,
-    too_many_products = 10,
-    version_conflict = 11,
+    not_paid = 7,
+    not_retryable = 8,
+    not_signed_in = 9,
+    order_exists = 10,
+    order_not_pending = 11,
+    order_paid = 12,
+    payment_charging = 13,
+    payment_unknown = 14,
+    product_not_found = 15,
+    too_many_guesses = 16,
+    too_many_products = 17,
+    total_too_large = 18,
+    version_conflict = 19,
 
     pub fn from_string(name: []const u8) ?Status {
         inline for (@typeInfo(Status).@"enum".fields) |f| {
@@ -256,7 +264,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
         } }, // .get_product
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, name, description, price_cents, inventory, version, active\n       FROM products\n       WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%')\n       ORDER BY id\n       LIMIT 50",
+                .sql = "SELECT id, name, price_cents, inventory, version\n       FROM products\n       WHERE active = 1 AND (?1 = '' OR name LIKE '%' || ?1 || '%')\n       ORDER BY id\n       LIMIT 50",
                 .mode = .query_all,
                 .params = &.{.{ .source = .query_param, .field = "q", .int_val = 0, .absent = .fallback_or_empty, .fallback = "" }},
                 .key = "products",
@@ -325,6 +333,12 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
                 .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
                 .key = "collection",
             },
+            .{
+                .sql = "SELECT active FROM products WHERE id = ?1",
+                .mode = .query,
+                .params = &.{.{ .source = .body_field, .field = "product_id", .int_val = 0, .absent = .empty }},
+                .key = "product",
+            },
         } }, // .add_collection_member
         .{ .queries = &.{
             .{
@@ -367,24 +381,36 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
         } }, // .list_orders
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
+                .sql = "SELECT id, total_cents, status, payment_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
                 .mode = .query,
                 .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
                 .key = "order",
             },
+            .{
+                .sql = "SELECT product_id, quantity FROM order_items WHERE order_id = ?1",
+                .mode = .query_all,
+                .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+                .key = "items",
+            },
         } }, // .complete_order
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, items_len, status, timeout_at, payment_ref FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
+                .sql = "SELECT status, payment_status FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
                 .mode = .query,
                 .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
                 .key = "order",
+            },
+            .{
+                .sql = "SELECT product_id, quantity FROM order_items WHERE order_id = ?1",
+                .mode = .query_all,
+                .params = &.{.{ .source = .id, .field = "", .int_val = 0 }},
+                .key = "items",
             },
         } }, // .cancel_order
         .{ .queries = &.{} }, // .search_products — no prefetch
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE active = 1 ORDER BY id LIMIT ?1",
+                .sql = "SELECT id, name, price_cents, inventory, version FROM products WHERE active = 1 ORDER BY id LIMIT ?1",
                 .mode = .query_all,
                 .params = &.{.{ .source = .literal_int, .field = "", .int_val = 50 }},
                 .key = "products",
@@ -405,7 +431,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
         .{ .queries = &.{} }, // .request_login_code — no SQL
         .{ .queries = &.{
             .{
-                .sql = "SELECT email, code, expires_at FROM login_codes WHERE email = ?1",
+                .sql = "SELECT code, expires_at, wrong_guesses FROM login_codes WHERE email = ?1",
                 .mode = .query,
                 .params = &.{.{ .source = .body_field, .field = "email", .int_val = 0, .absent = .empty }},
                 .key = "login_code",
@@ -449,7 +475,7 @@ pub fn prefetch_specs(comptime PrefetchSpec: type) [40]?PrefetchSpec {
         null, // .payment_failed — 2-RT
         .{ .queries = &.{
             .{
-                .sql = "SELECT id, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
+                .sql = "SELECT id, status, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)",
                 .mode = .query,
                 .params = &.{ .{ .source = .id, .field = "", .int_val = 0 }, .{ .source = .visitor, .field = "", .int_val = 0 }, .{ .source = .user, .field = "", .int_val = 0 } },
                 .key = "order",
@@ -703,14 +729,14 @@ pub const prefetch_keys = [40][]const []const u8{
     &.{"collection"}, // .get_collection
     &.{"collections"}, // .list_collections
     &.{"collection"}, // .delete_collection
-    &.{"collection"}, // .add_collection_member
+    &.{ "collection", "product" }, // .add_collection_member
     &.{"collection"}, // .remove_collection_member
     &.{ "source", "target" }, // .transfer_inventory
-    &.{"products"}, // .create_order
+    &.{ "existing", "products" }, // .create_order
     &.{"order"}, // .get_order
     &.{"orders"}, // .list_orders
-    &.{"order"}, // .complete_order
-    &.{"order"}, // .cancel_order
+    &.{ "order", "items" }, // .complete_order
+    &.{ "order", "items" }, // .cancel_order
     &.{}, // .search_products
     &.{ "products", "collections", "orders" }, // .page_load_dashboard
     &.{}, // .request_login_code
@@ -753,18 +779,18 @@ pub const operation_statuses = [40][]const Status{
     &.{ .not_found, .ok }, // .get_collection
     &.{.ok}, // .list_collections
     &.{ .not_found, .ok }, // .delete_collection
-    &.{ .not_found, .ok }, // .add_collection_member
+    &.{ .not_found, .product_not_found, .ok }, // .add_collection_member
     &.{ .not_found, .ok }, // .remove_collection_member
     &.{ .not_found, .insufficient_inventory, .ok }, // .transfer_inventory
-    &.{ .too_many_products, .not_found, .insufficient_inventory, .ok }, // .create_order
+    &.{ .too_many_products, .order_exists, .not_found, .insufficient_inventory, .total_too_large, .ok }, // .create_order
     &.{ .not_found, .ok }, // .get_order
     &.{.ok}, // .list_orders
-    &.{ .not_found, .order_not_pending, .ok }, // .complete_order
-    &.{ .not_found, .order_not_pending, .ok }, // .cancel_order
+    &.{ .not_found, .order_not_pending, .not_paid, .order_paid, .payment_charging, .payment_unknown, .ok }, // .complete_order
+    &.{ .not_found, .order_not_pending, .order_paid, .payment_charging, .payment_unknown, .ok }, // .cancel_order
     &.{}, // .search_products
     &.{.ok}, // .page_load_dashboard
     &.{.ok}, // .request_login_code
-    &.{ .invalid_code, .code_expired, .ok }, // .verify_login_code
+    &.{ .invalid_code, .code_expired, .too_many_guesses, .ok }, // .verify_login_code
     &.{.ok}, // .logout
     &.{.ok}, // .page_load_login
     &.{}, // .charge_payment
@@ -781,14 +807,14 @@ pub const operation_statuses = [40][]const Status{
     &.{ .not_found, .ignored, .ok }, // .payment_charged
     &.{ .not_found, .ignored, .ok }, // .payment_declined
     &.{ .not_found, .ignored, .ok }, // .payment_failed
-    &.{ .not_found, .not_retryable, .ok }, // .retry_payment
+    &.{ .not_found, .order_not_pending, .not_retryable, .ok }, // .retry_payment
 };
 
 /// The browser engine's build: the first 16 bytes of the SHA-256 of
 /// the engine's file (`kissly.generated.js`, beside this file), which
 /// is served at `/kissly-<build>.js`. Every answer to the engine is
 /// stamped with it, and every call of the engine states it.
-pub const engine_build: u128 = 0xd2d26754f18b69942f3a7ffbb2cc10e6;
+pub const engine_build: u128 = 0x670a7888ea95b6bd522d255c002c6210;
 
 /// Whether a navigation to each operation is answered with the engine's
 /// document: every operation with a GET route that a sidecar renders.
@@ -841,9 +867,9 @@ pub const engine_pages = [40]bool{
 pub fn files(comptime File: type) []const File {
     return &.{
         .{
-            .path = "/kissly-d2d26754f18b69942f3a7ffbb2cc10e6.js",
+            .path = "/kissly-670a7888ea95b6bd522d255c002c6210.js",
             .content_type = "text/javascript; charset=utf-8",
-            .digest = 0xd2d26754f18b69942f3a7ffbb2cc10e6,
+            .digest = 0x670a7888ea95b6bd522d255c002c6210,
             .bytes = @embedFile("kissly.generated.js"),
         },
     };
@@ -867,10 +893,16 @@ pub fn schema(comptime Schema: type, comptime Migration: type) Schema {
             .sql = @embedFile("schema/0002_references.sql"),
             .digest = 0xf93f02efd77f4917e8912d84f6a640af66b1141d1bedcddc39f2333ff0860db4,
         },
+        .{
+            .number = 3,
+            .name = "0003_login_code_guesses.sql",
+            .sql = @embedFile("schema/0003_login_code_guesses.sql"),
+            .digest = 0xd8901e0264570a43f3ae0687141fd5143fe6eb865461c6ca8aee02e1f9fa82d6,
+        },
     };
     return .{
         .sql = @embedFile("schema/schema.sql"),
-        .digest = 0xb267c0d89a9b33cdc2cf18f1dd9bbc95fbd16654749bec6675c27f8ad3e9fb4a,
+        .digest = 0xed270f6e7d3315fac9840ac2e50b7f7fcdede558e4e0134b96fd6c12bc43cc3d,
         .migrations = migrations,
     };
 }
@@ -879,4 +911,4 @@ pub fn schema(comptime Schema: type, comptime Migration: type) Schema {
 /// and of the manifest written with it, as the scanner computed it.
 /// A sidecar states in READY the digest of the build its table was
 /// generated in, and the server refuses a sidecar of another build.
-pub const build_digest: u128 = 0x1483e042e16936dc49d81d16a3c0bcfd;
+pub const build_digest: u128 = 0xeec84a79d062d99b30f0a7ecc29919ef;

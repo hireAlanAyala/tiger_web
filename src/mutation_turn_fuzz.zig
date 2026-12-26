@@ -240,8 +240,8 @@ const account_sql = "SELECT id, name, description, price_cents, inventory, versi
     "FROM products WHERE id = ?1";
 /// Every account, as the example's `list_products` reads them for
 /// `?q=a`: every account's name ("account") holds it.
-const accounts_sql = "SELECT id, name, description, price_cents, inventory, version, active " ++
-    "FROM products WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%') " ++
+const accounts_sql = "SELECT id, name, price_cents, inventory, version " ++
+    "FROM products WHERE active = 1 AND (?1 = '' OR name LIKE '%' || ?1 || '%') " ++
     "ORDER BY id LIMIT 50";
 const accounts_query = "a";
 /// A read of every account on two trips: `list_products` reads its `q`
@@ -313,6 +313,9 @@ fn transfer_page(
 }
 
 /// A read's page: the visitor its CALL named, and each account it read.
+/// Of one account it says who wrote it; of all it does not, since the
+/// example's lists do not read the column that holds it. Its version
+/// names the writer as well: each commit to an account takes the next.
 fn read_page(buffer: *[page_max]u8, visitor: u128, rows: []const AccountRow) []const u8 {
     assert(visitor != 0);
     assert(rows.len > 0);
@@ -321,12 +324,13 @@ fn read_page(buffer: *[page_max]u8, visitor: u128, rows: []const AccountRow) []c
     const writer = stream.writer();
     writer.print("<div>{x}|", .{visitor}) catch unreachable;
     for (rows) |row| {
-        writer.print("{d}:{d}.{d}.{x};", .{
+        writer.print("{d}:{d}.{d}", .{
             row.index,
             row.account.inventory,
             row.account.version,
-            row.account.writer,
         }) catch unreachable;
+        if (rows.len == 1) writer.print(".{x}", .{row.account.writer}) catch unreachable;
+        writer.writeAll(";") catch unreachable;
     }
     writer.writeAll("</div>") catch unreachable;
     return stream.getWritten();

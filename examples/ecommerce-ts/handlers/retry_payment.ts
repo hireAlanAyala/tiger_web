@@ -28,7 +28,7 @@ export function route(req: RouteRequest): RouteResult | null {
 // [prefetch] .retry_payment
 export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   return {
-    order: db.query("SELECT id, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", ctx.id, ctx.visitor, ctx.user),
+    order: db.query("SELECT id, status, total_cents, payment_status, charge_key FROM orders WHERE id = ?1 AND (visitor = ?2 OR user_id = ?3)", ctx.id, ctx.visitor, ctx.user),
   };
 }
 
@@ -36,6 +36,8 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 export function handle(ctx: HandleContext, db: WriteDb): string {
   const order = ctx.prefetched.order;
   if (!order) return "not_found";
+  // A cancelled or failed order is never charged again.
+  if (order.status !== "pending") return "order_not_pending";
   if (order.payment_status !== "unknown" && order.payment_status !== "declined") {
     return "not_retryable";
   }
@@ -66,6 +68,10 @@ export function render(ctx: RenderContext, page: Page): void {
     case "not_found":
       answer(ctx, page, "Order not found",
         '<div id="retry-payment" class="error">Order not found</div>');
+      return;
+    case "order_not_pending":
+      answer(ctx, page, "Order is not pending",
+        '<div id="retry-payment" class="error">Order is not pending</div>');
       return;
     case "not_retryable":
       answer(ctx, page, "The payment is not one to try again",
