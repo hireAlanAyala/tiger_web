@@ -49,11 +49,8 @@ Left out for now: a table of the workers' runs for rules to read
 
 ## Order
 
-- [ ] **Do inferred inputs reach real bugs?** The shop's real server,
-      four of its old bugs put back (one product twice in an order, items
-      not checked, more than 10 items, any visitor reads any order),
-      10,000 generated requests. Fewer than three reached: developers
-      declare their inputs, and that is designed first.
+- [x] **Do inferred inputs reach real bugs?** Yes, 2026-12-26, on the
+      second try. See "What the test of the inputs found".
 - [ ] **Does the simulated server do what the production server does?**
       The same recorded requests through both, compared: answers, writes,
       dispatches, the final database.
@@ -63,3 +60,45 @@ Left out for now: a table of the workers' runs for rules to read
       report of what was reached, shortening, kept runs.
 - [ ] `rules.sql`, then `before.`.
 - [ ] Workers' ends, a crash and the request sent again, the quiet end.
+
+## What the test of the inputs found
+
+The shop's real server, 10,000 requests a run, ten seeds a bug. A bug
+counts as reached when at least 8 of the 10 seeds reach it.
+
+The first generator failed: of four old bugs it reached one. The second
+was tuned on those four, frozen, and then tried on eight new bugs that
+another agent had chosen and planted without showing them. The rule was
+fixed beforehand: inputs stay inferred if they reach six of the eight.
+
+| Generator | New bugs reached | Requests that commit |
+|---|---|---|
+| Inferred | 8 of 8 | 36% |
+| Declared (66 lines for 25 actions) | 7 of 8 | 35% |
+| The first one | 3 of 8 | 8% |
+
+So inputs are inferred, and a developer declares nothing. What the first
+version keeps, by what was lost without it:
+
+- **Which table an id belongs to, learned from the database.** Without
+  it one bug is never reached and half as many requests commit.
+- **Runs of 200 requests**, each with its own choice of actions and
+  weights. In one long run every bug is reached by 8 seeds or fewer.
+- **Acting again on what was just touched**: much the same, but one bug took
+  eight times as many requests without it.
+
+What it also says:
+
+- **The failure page noticed none of the eight.** Every one was a wrong
+  answer that looked right. Without rules `check` would have passed all
+  eight shops, so `rules.sql` is not an extra.
+- The weakest was a transfer from a product to itself: 8 seeds of 10,
+  the last after 9,741 requests. A short run can miss such a bug.
+
+What it does not show:
+
+- The recorded requests held a success for every action. An action nobody
+  recorded has no body to start from; a poor recording was not tried, and
+  the report must name such actions.
+- One small shop, whose fields are named as its columns are.
+- No bug that needs a worker to fail, a crash, or two requests at once.
