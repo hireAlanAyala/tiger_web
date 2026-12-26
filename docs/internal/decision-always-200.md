@@ -4,6 +4,23 @@
 browser engine replaced it.** The rule stands: every answer is 200. A
 call's failure is the engine's notice, not a Datastar event.
 
+**2026-12-26: a request over the server's limits is answered too.** A
+body over the project's limit, or an address and headers over 8,192
+bytes, had its connection closed with no answer, and the person saw the
+browser's own error. It gets 200 and the framework's page now, or the
+engine's notice: nothing was changed, what was sent is too large, and
+the limit. Not 413, 414 or 431, for the reasons below. The answer is
+sent at once and what the client still sends is read and dropped, within
+bounds, because a socket closed with unread bytes is reset and the page
+is lost (`src/framework/connection_refusal.zig`). The connection is never
+used for another request.
+
+A **malformed** request is still closed with no answer: when a server
+cannot say where a request ends or whose it is (two lengths, a transfer
+coding, a line that is no header), whatever it writes may reach another
+request of a proxy in front. A browser sends none. TigerBeetle likewise
+ends the connection of a peer whose message is invalid.
+
 ## Problem
 
 Tiger_web returned HTTP 4xx/5xx status codes for application errors:

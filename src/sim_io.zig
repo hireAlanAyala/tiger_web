@@ -143,6 +143,16 @@ pub const SimIO = struct {
         /// The server shut its socket down or closed it: the client
         /// has seen the end of what it is sent.
         server_closed: bool,
+        /// The server shut down only its sending side: the client has
+        /// read to the end, and what it sends still arrives.
+        server_sent_end: bool,
+        /// The client ended its side (`end_client`): the server receives
+        /// what it had sent, then end of file. It still reads.
+        send_ended: bool,
+        /// The server closed the socket with bytes of the client's
+        /// unread, so the kernel reset it: a real client may lose what
+        /// it was sent and had not read (`close`).
+        reset: bool,
         fd: fd_t,
         /// Which listener this client connects to. Models the OS:
         /// accept(listen_fd) only returns connections for that socket.
@@ -164,6 +174,9 @@ pub const SimIO = struct {
                 .connected = false,
                 .accepted = false,
                 .server_closed = false,
+                .server_sent_end = false,
+                .send_ended = false,
+                .reset = false,
                 .fd = 0,
                 .target_listen_fd = 1,
                 .send_buf = &.{},
@@ -245,6 +258,9 @@ pub const SimIO = struct {
         self.clients[client_index].connected = true;
         self.clients[client_index].accepted = false;
         self.clients[client_index].server_closed = false;
+        self.clients[client_index].server_sent_end = false;
+        self.clients[client_index].send_ended = false;
+        self.clients[client_index].reset = false;
         self.clients[client_index].fd = self.next_fd;
         self.next_fd += 1;
         self.clients[client_index].target_listen_fd = target_listen_fd;
@@ -269,11 +285,31 @@ pub const SimIO = struct {
         self.clients[client_index].connected = false;
     }
 
+    /// The client ends its side, all it injected sent, and reads on:
+    /// `shutdown(SHUT_WR)`, or a close once it has read its answer.
+    pub fn end_client(self: *SimIO, client_index: usize) void {
+        assert(client_index < max_clients);
+        assert(self.clients[client_index].connected);
+        self.clients[client_index].send_ended = true;
+    }
+
+    /// Whether the client has read to the end of what it is sent.
+    pub fn sent_end(client: *const SimClient) bool {
+        return client.server_closed or client.server_sent_end;
+    }
+
     /// Inject raw bytes from a simulated client.
     pub fn inject_bytes(self: *SimIO, client_index: usize, data: []const u8) void {
         assert(client_index < max_clients);
         const client = &self.clients[client_index];
         assert(client.connected);
+        assert(!client.send_ended);
+        // Received whole: the buffer is used again from its start, so a
+        // client may send more in its life than it holds at once.
+        if (client.send_pos == client.send_len) {
+            client.send_pos = 0;
+            client.send_len = 0;
+        }
         assert(client.send_len + data.len <= client.send_buf.len);
         stdx.copy_disjoint(.exact, u8, client.send_buf[client.send_len..][0..data.len], data);
         client.send_len += @intCast(data.len);
@@ -603,7 +639,7 @@ pub const SimIO = struct {
     pub fn read_close_response(self: *SimIO, client_index: usize) ?HttpResponse {
         assert(client_index < max_clients);
         const client = &self.clients[client_index];
-        if (!client.server_closed) return null;
+        if (!sent_end(client)) return null;
         if (client.recv_len == 0) return null;
         const data = client.recv_buf[0..client.recv_len];
 
@@ -793,7 +829,7 @@ pub const SimIO = struct {
             if (client.fd == fd and client.connected) {
                 // Shut down: the kernel refuses (EPIPE), as for the
                 // send in `complete`.
-                if (client.server_closed) return null;
+                if (sent_end(client)) return null;
                 if (client.stalled) return null;
                 const max = @min(buffer.len, client.recv_buf.len - client.recv_len);
                 if (max == 0) return null;
@@ -818,14 +854,20 @@ pub const SimIO = struct {
     /// at their next turn in `run_for_ns`: io_uring wakes an operation
     /// waiting on a socket when it is shut down, and kqueue reports its
     /// event (end of file). The fd stays open until `close`.
+    ///
+    /// Shut down on the sending side only (a refusal's,
+    /// `connection_refusal.zig`), the client reads to the end and nothing
+    /// else changes: what it sends is received on.
     pub fn shutdown(self: *SimIO, fd: fd_t, how: std.posix.ShutdownHow) void {
         assert(fd > 0);
-        // The one way the server shuts a socket down: `connection.zig`
-        // and `message_bus.zig` end a connection both ways.
-        assert(how == .both);
         for (&self.clients) |*client| {
-            if (client.fd == fd) {
-                client.server_closed = true;
+            if (client.fd != fd) continue;
+            switch (how) {
+                // `connection.zig` and `message_bus.zig` end a
+                // connection both ways.
+                .both => client.server_closed = true,
+                .send => client.server_sent_end = true,
+                .recv => unreachable,
             }
         }
     }
@@ -848,6 +890,7 @@ pub const SimIO = struct {
         if (self.pending_on(fd) > 0) return;
         for (&self.clients) |*client| {
             if (client.fd == fd) {
+                if (client.send_pos < client.send_len) client.reset = true;
                 client.server_closed = true;
             }
         }
@@ -927,7 +970,8 @@ pub const SimIO = struct {
                         // After shutdown: the bytes the peer had sent,
                         // then end of file (0), never a wait (`shutdown`).
                         // This unblocks `terminate_join` and `close_join`.
-                        if (client.server_closed and remaining == 0) {
+                        // Or the client ended its side.
+                        if ((client.server_closed or client.send_ended) and remaining == 0) {
                             completion.callback(completion.context, 0);
                             return;
                         }
@@ -964,7 +1008,7 @@ pub const SimIO = struct {
                     if (client.connected and client.fd == completion.fd) {
                         // Shut down: the send fails (EPIPE), whether it
                         // waited or not (`shutdown`).
-                        if (client.server_closed) {
+                        if (sent_end(client)) {
                             completion.callback(completion.context, -1);
                             return;
                         }

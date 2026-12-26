@@ -152,6 +152,27 @@ the same, nothing of it saved:
 Nothing of the request was saved. Which rules belong in your schema,
 and which in your handlers: [Where a rule goes](where-a-rule-goes.md).
 
+### A request that is too large
+
+A request whose body is over your project's `body_max`, or whose address
+and headers together are over 8,192 bytes, runs none of your code. The
+page says that nothing was changed, that what was sent is too large, and
+the limit; a call from a page's script gets the same words in a notice.
+It has no reference and no record, because no action was named yet. The
+log has one line for it, which names the limit and what sets it:
+
+```
+request too large: a body of 15000 bytes, the limit is 8192: body_max in .tigerweb sets it
+```
+
+`body_max` is yours to raise (`build-dev-deploy.md`). The 8,192 bytes of
+address and headers are fixed: send long text in a body (a form with
+`method=post`), not in the address, and keep little in cookies.
+
+The page arrives even while the browser is still sending, up to 64 MiB
+or 30 seconds of it. Past that the connection is cut, and the browser
+shows an error of its own.
+
 ### When the server itself stops
 
 A bug in the server, or a Zig handler that panics, ends the server: it

@@ -5,15 +5,15 @@
 # failure, crash, worker or request. src/write_ledger.zig says more.
 
 13631904 memset x2 framework.server.ServerType.wire_sidecar  # startup: the messages of the control socket, allocated once
-10596352 memset x1 framework.server.ServerType.init  # startup: the connections, allocated once
+10600448 memset x1 framework.server.ServerType.init  # startup: the connections, allocated once
 9502720 memset x1 framework.server.ServerType.wire_sidecar  # startup: the workers' shared memory, zeroed once
 2424832 memset x1 framework.server.ServerType.wire_sidecar  # startup: the requests' shared memory, zeroed once
 2097152 memset x5 replay_command.run_all  # command: `replay --all`, its processes' frames
 1607488 memset x1 framework.server.ServerType.init  # startup: the slots' large memory, allocated once
 1048576 memset x1 framework.server.ServerType.init  # startup: the large response buffers, allocated once
 1048576 memset x1 framework.server.ServerType.wire_sidecar  # startup: the server's copies of the answers, allocated once
-904912 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
-904912 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
+904928 memcpy x1 framework.server.ServerType.init  # startup: the server's struct, returned by `init`
+904928 memcpy x1 main.server_run  # startup: the server's struct, returned by `init`
 524288 memset x2 main.failures_reference_run  # command: `failures`, a record's frames
 524288 memset x1 replay_command.records_read  # command: `replay`, a record's frames
 269328 memset x1 main.server_run  # startup: the index the log is read into
@@ -24,15 +24,16 @@
 262144 memset x1 replay_command.HandlersProcess.start  # command: `replay`, the frame the handlers answer into
 244170 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
 244170 memset x1 framework.server.ServerType.init  # startup: the rows of the CALL being built, allocated once
-82784 memset x8 framework.server.ServerType.init  # startup: a connection, for each
-81921 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
+82816 memset x4 framework.server.ServerType.init  # startup: a connection, for each
 76304 memcpy x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
 67504 memcpy x1 framework.server.ServerType.init  # startup: the crons' schedule
 65552 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
-44622 memset x1 framework.failure_page.engine_event_write  # failure: the engine's notice, for a call refused, failed or of an old page
+65537 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
+44660 memset x1 framework.failure_page.engine_event_write  # failure: the engine's notice, for a call refused, failed or of an old page
 44183 memset x1 framework.server.ServerType.failure_respond  # failure: the record on a failure page, with --failures-on-page only
 16512 memset x1 replay_command.run_all  # command: `replay --all`, its processes
 16481 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
+16408 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
 13699 memset x1 framework.server.ServerType.init  # startup: the live streams' places, all free
 10720 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
 8728 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text

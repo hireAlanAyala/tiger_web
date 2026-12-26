@@ -210,7 +210,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         assert(@hasDecl(App.Operation, "is_mutation"));
     }
 
-    const Connection = ConnectionType(IO, App.request_body_max, App.engine_build != 0);
+    const Connection = ConnectionType(IO, App.request_body_max, App.engine_build);
     const ServerStreams = ServerStreamsType(Connection, App.live_operations.len);
     const HandleRender = @import("sidecar_dispatch.zig").HandleRenderType(App.body_max);
     // Resolved Handlers — native or sidecar, selected at comptime.
@@ -576,6 +576,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         failure_development: ?*failure_page.Development = null,
         /// Cross-site writes refused: their warnings (`cross_site.zig`).
         cross_site_refusals: cross_site.Refusals = .{},
+        /// Requests over a limit, being refused (`connection_refusal.zig`).
+        refusals: @import("connection_refusal.zig").Refusals = .{},
         /// Assembly scratch — used by wal.append_writes to build the entry
         /// (header + writes) before writing to disk.
         wal_scratch: [@import("wal.zig").entry_max]u8 = undefined,
@@ -973,6 +975,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     on_connection_close,
                     on_connection_stream_sent,
                     &server.response_pool,
+                    &server.refusals,
                 );
             }
         }
@@ -1085,9 +1088,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         pub fn stream_sent(server: *Server, conn: *Connection) void {
             switch (conn.state) {
                 .streaming => server.live.sent(server.connections, conn, server.tick_count),
-                .free, .receiving, .ready, .sending, .sending_file, .ending, .closing => {
-                    unreachable;
-                },
+                .free, .receiving, .ready, .sending, .sending_file => unreachable,
+                .refusing, .ending, .closing => unreachable,
             }
         }
 
@@ -4775,7 +4777,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .receiving => connections_receiving += 1,
                     .ready => connections_ready += 1,
                     .sending, .sending_file => connections_sending += 1,
-                    .streaming, .ending, .closing, .free => {},
+                    .refusing, .streaming, .ending, .closing, .free => {},
                 }
             }
             // Pair: the sum of by-state counters equals the total active count.

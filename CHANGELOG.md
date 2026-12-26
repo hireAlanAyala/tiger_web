@@ -6,6 +6,18 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#127](https://github.com/hireAlanAyala/tiger_web/pull/127)
+
+  A request that is too large is answered. Before, a body over the project's `body_max`, or an
+  address and headers over 8,192 bytes, had its connection closed with no answer: the person saw
+  the browser's own error, and the log said only `invalid HTTP request`.
+
+  - The person sees that nothing was changed, that what was sent is too large, and the limit: a page
+    for a link or a form, the notice for a call of a page's script. The page arrives while the
+    browser is still sending, up to 64 MiB or 30 seconds.
+  - The log has one line, `request too large: ...`, with the limit and what sets it.
+  - A malformed request is closed with no answer, as before.
+
 - [#112](https://github.com/hireAlanAyala/tiger_web/pull/112)
 
   A server that panics or faults stops, within 5 seconds, on every machine. Before, on 64-bit ARM

@@ -754,6 +754,130 @@ test "start: at the connection limit the next client waits, and the log says so 
     try std.testing.expectEqual(@as(u32, 1), try log_count(arena, log_path, limit_text));
 }
 
+/// What a client that sent all of its request, and only then reads, gets
+/// until the server ends its side. A reset is an error of the read's: the
+/// page it would destroy is what these tests are for.
+fn answer_read(
+    address: std.net.Address,
+    head: []const u8,
+    body_len: usize,
+    options: struct { piece_len: usize, pause_ms: u64 },
+    buffer: []u8,
+) ![]const u8 {
+    const stream = try std.net.tcpConnectToAddress(address);
+    defer stream.close();
+
+    try std.posix.setsockopt(
+        stream.handle,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        std.mem.asBytes(&std.posix.timeval{ .sec = 20, .usec = 0 }),
+    );
+    try stream.writeAll(head);
+    const piece = [_]u8{'b'} ** (64 * 1024);
+    assert(options.piece_len <= piece.len);
+    var sent: usize = 0;
+    while (sent < body_len) {
+        const len = @min(options.piece_len, body_len - sent);
+        try stream.writeAll(piece[0..len]);
+        sent += len;
+        if (options.pause_ms > 0) std.time.sleep(options.pause_ms * std.time.ns_per_ms);
+    }
+    const len = try stream.readAll(buffer);
+    assert(len < buffer.len);
+    return buffer[0..len];
+}
+
+test "start: a request over a limit is answered whole, fast or slow; a malformed one is not" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    var random_bytes: [4]u8 = undefined;
+    std.crypto.random.bytes(&random_bytes);
+    const suffix: [8]u8 = std.fmt.bytesToHex(random_bytes, .lower);
+    const db_file = try shell.fmt("./.zig-cache/tmp/tiger-web-int-large-{s}.db", .{&suffix});
+    try std.fs.cwd().makePath("./.zig-cache/tmp");
+    defer for (&[_][]const u8{ "", "-wal", "-shm", ".wal", ".failures" }) |end| {
+        std.fs.cwd().deleteFile(shell.fmt("{s}{s}", .{ db_file, end }) catch "") catch {};
+    };
+
+    var port_buffer: [6]u8 = undefined;
+    const spawned = try shell.spawn_server_read_port(
+        &port_buffer,
+        "{tiger_web} start --port=0 --db={db}",
+        .{ .tiger_web = tiger_web, .db = db_file },
+    );
+    var child = spawned.child;
+    defer {
+        _ = std.posix.kill(child.id, std.posix.SIG.TERM) catch {};
+        _ = child.wait() catch {};
+    }
+
+    const port = try std.fmt.parseInt(u16, spawned.port, 10);
+    const address = try std.net.Address.parseIp4("127.0.0.1", port);
+    var buffer: [16 * 1024]u8 = undefined;
+
+    // A file of 20 MB as fast as it goes, far past what the kernel holds
+    // for a socket nobody reads; 400 KB over two seconds; a byte over.
+    const post = "POST /products HTTP/1.1\r\nHost: localhost\r\nContent-Length: {d}\r\n\r\n";
+    const bodies = [_]struct { len: usize, piece_len: usize, pause_ms: u64 }{
+        .{ .len = 20_000_000, .piece_len = 64 * 1024, .pause_ms = 0 },
+        .{ .len = 400_000, .piece_len = 4_000, .pause_ms = 20 },
+        .{ .len = 4_097, .piece_len = 4_097, .pause_ms = 0 },
+    };
+    for (bodies) |body| {
+        const head = try shell.fmt(post, .{body.len});
+        const answer = try answer_read(address, head, body.len, .{
+            .piece_len = body.piece_len,
+            .pause_ms = body.pause_ms,
+        }, &buffer);
+        try expect_too_large(answer, "At most 4,096 bytes");
+    }
+    // An address of 300 KB; the page is a document's, whole as well.
+    const long = try shell.fmt("GET /{s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{
+        "a" ** 300_000,
+    });
+    const address_long =
+        try answer_read(address, long, 0, .{ .piece_len = 1, .pause_ms = 0 }, &buffer);
+    try expect_too_large(address_long, "This address is too long");
+
+    // Malformed: closed, with nothing said.
+    const malformed = "POST /products HTTP/1.1\r\nContent-Length: 5\r\n" ++
+        "Content-Length: 9000\r\n\r\n";
+    const closed =
+        try answer_read(address, malformed, 0, .{ .piece_len = 1, .pause_ms = 0 }, &buffer);
+    try std.testing.expectEqualStrings("", closed);
+
+    // And the server serves on.
+    const served = try answer_read(
+        address,
+        "GET /products HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        0,
+        .{ .piece_len = 1, .pause_ms = 0 },
+        &buffer,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, served, "HTTP/1.1 200"));
+    try std.testing.expectEqual(null, failure_page.outcome_of(served));
+}
+
+/// The framework's page, whole, that says `text`.
+fn expect_too_large(answer: []const u8, text: []const u8) !void {
+    errdefer std.debug.print("answered: {s}\n", .{answer});
+    try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200 OK\r\n"));
+    const head, const page = stdx.cut(answer, "\r\n\r\n") orelse
+        return error.TestUnexpectedResult;
+    _, const length_on = stdx.cut(head, "Content-Length: ") orelse
+        return error.TestUnexpectedResult;
+    const length_end = std.mem.indexOfScalar(u8, length_on, '\r') orelse length_on.len;
+    const length = try std.fmt.parseInt(usize, length_on[0..length_end], 10);
+    try std.testing.expectEqual(length, page.len);
+    try std.testing.expectEqual(.failed, failure_page.outcome_of(page).?);
+    try std.testing.expect(std.mem.indexOf(u8, page, "Nothing was changed.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, page, text) != null);
+}
+
 fn log_count(arena: std.mem.Allocator, path: []const u8, text: []const u8) !u32 {
     const log = std.fs.cwd().readFileAlloc(arena, path, 16 * 1024 * 1024) catch "";
     return @intCast(std.mem.count(u8, log, text));

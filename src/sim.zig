@@ -32,6 +32,7 @@ pub const SimIO = sim_io.SimIO;
 comptime {
     // The connection's side of a stream, with SimIO and no server.
     _ = @import("sim_connection_streams.zig");
+    _ = @import("sim_connection_refusal.zig");
 }
 
 // Silence framework log noise and cap address space.
@@ -671,7 +672,7 @@ test "headers: at most max_header_size bytes, however the bytes arrive" {
     // buffer: headers longer than the limit that arrived with their end
     // in the same read were taken, up to the receive buffer's size.
     const header_sizes = [_]usize{ http.max_header_size, http.max_header_size + 1 };
-    const marks_expected = [_][]const u8{ "unmapped request", "invalid HTTP" };
+    const marks_expected = [_][]const u8{ "unmapped request", "request too large: its address" };
     for (header_sizes, marks_expected) |header_size, mark_expected| {
         var seed_prng = PRNG.from_seed_testing();
         var io = SimIO.init(seed_prng.int(u64));
@@ -714,14 +715,17 @@ test "headers: at most max_header_size bytes, however the bytes arrive" {
         io.inject_bytes(0, request[0..header_size]);
         run_ticks(&server, &io, 50);
         try mark.expect_hit();
+        const response = io.read_close_response(0) orelse return error.TestUnexpectedResult;
+        const too_long = std.mem.indexOf(u8, response.body, "This address is too long");
+        try std.testing.expectEqual(header_size > http.max_header_size, too_long != null);
     }
 }
 
 test "request body: the shop's limit is the default, 4,096 bytes" {
     // The shop declares no request body limit: it is the framework's
     // default, whatever its message body (672 bytes, its largest body
-    // type). A body of exactly the limit is read and answered; one byte
-    // more closes the connection unanswered.
+    // type). A body of exactly the limit is saved; one byte more is
+    // answered that it is too large, and nothing is saved.
     comptime assert(App.request_body_max == http.body_max);
     comptime assert(App.body_max == 672);
     const json = "{\"id\":\"" ++ test_uuid1 ++ "\",\"name\":\"Padded\",\"price_cents\":100}";
@@ -757,7 +761,7 @@ test "request body: the shop's limit is the default, 4,096 bytes" {
         stdx.copy_disjoint(.exact, u8, body[0..json.len], json);
         @memset(body[json.len..body_len], ' ');
 
-        const mark = marks.check("invalid HTTP");
+        const mark = marks.check("request too large: a body");
         io.inject_post(0, "/products", body[0..body_len]);
         if (body_len == http.body_max) {
             const resp = run_until_response(&server, &io, 0, 500) orelse
@@ -767,7 +771,27 @@ test "request body: the shop's limit is the default, 4,096 bytes" {
         } else {
             run_ticks(&server, &io, 100);
             try mark.expect_hit();
-            try std.testing.expectEqual(@as(u32, 0), io.clients[0].recv_len);
+            const response = io.read_close_response(0) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(failure_page.Outcome.failed, response.failure().?);
+            const limit_said = std.mem.indexOf(u8, response.body, "At most 4,096 bytes");
+            try std.testing.expect(limit_said != null);
+            // It ends with its client, the connection is used again, and
+            // nothing was saved.
+            try std.testing.expectEqual(@as(u32, 1), server.refusals.open);
+            io.end_client(0);
+            run_ticks(&server, &io, 10);
+            try std.testing.expect(io.clients[0].server_closed);
+            try std.testing.expect(!io.clients[0].reset);
+            try std.testing.expectEqual(@as(u32, 0), server.refusals.open);
+            try std.testing.expectEqual(@as(u32, 0), server.connections_used);
+            io.disconnect_client(0);
+            io.connect_client(0, server.listen_fd);
+            run_ticks(&server, &io, 10);
+            io.inject_bytes(0, "GET /products HTTP/1.1\r\n\r\n");
+            const list = run_until_response(&server, &io, 0, 500) orelse
+                return error.TestUnexpectedResult;
+            try list.expect_ok();
+            try std.testing.expect(std.mem.indexOf(u8, list.body, "Padded") == null);
         }
     }
 }

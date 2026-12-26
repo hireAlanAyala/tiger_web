@@ -616,6 +616,49 @@ pub const live_refusal_bucket_ms: u32 = 500;
 /// `ServerStreams.periodic`.
 pub const live_ending_hold_ms: u32 = 200;
 
+// A request over a limit (its body, or its address and headers) is
+// answered that it is too large while its client may still be sending
+// it (`connection_refusal.zig`). A client that is still sending reads
+// the answer only when it is done, and a socket closed with bytes of its
+// client unread is reset, which destroys an answer not read yet: so what
+// it still sends is read and dropped. These three bound that. None of
+// them gives a client more than it had: one that sends half a request
+// and stops has always held its connection for as long as it liked.
+// Ours, not TigerBeetle's, whose peers are its own (`message_buffer.zig`:
+// a message over its limit ends the connection).
+
+/// The most bytes read and dropped after a request was found too large.
+/// Why 64 MiB: a photograph or a scan sent to a page that did not expect
+/// one (5 to 20 MB) arrives whole and its sender reads why; it is about
+/// what a 20 Mbit/s line sends in `refusal_time_max_ms`. Dropped into the
+/// connection's receive buffer: no memory. What an excess gets: the
+/// connection is cut, and its sender may see the browser's own error.
+/// Who checks: `connection_refusal.zig`, `recv_callback`.
+pub const refusal_bytes_max: u32 = 64 * 1024 * 1024;
+
+/// The longest a refusal takes, from the limit found to the connection
+/// ended, however its client sends or reads. Why 30 s: nginx's default
+/// for the same work (`lingering_time`). What an excess gets: cut, as for
+/// `refusal_bytes_max`. Who checks: `connection_refusal.zig`, `tick`.
+pub const refusal_time_max_ms: u32 = 30_000;
+
+/// The longest a refusal waits with nothing arriving and nothing sent.
+/// Why 5 s: nginx's default (`lingering_timeout`); a client that is
+/// still sending is never quiet so long, and one that has read its answer
+/// closes at once. What an excess gets: the connection ended; the answer
+/// was sent long before. Who checks: `connection_refusal.zig`, `tick`.
+pub const refusal_quiet_max_ms: u32 = 5_000;
+
+pub const refusal_time_max_ticks: u32 = refusal_time_max_ms / tick_ms;
+pub const refusal_quiet_max_ticks: u32 = refusal_quiet_max_ms / tick_ms;
+
+comptime {
+    assert(refusal_time_max_ticks * tick_ms == refusal_time_max_ms);
+    assert(refusal_quiet_max_ticks * tick_ms == refusal_quiet_max_ms);
+    assert(refusal_quiet_max_ticks > 0);
+    assert(refusal_quiet_max_ms < refusal_time_max_ms);
+}
+
 /// How far the lifetime and the retry are moved at random, either
 /// way, in percent of their value.
 pub const live_spread_percent: u32 = 20;

@@ -3,7 +3,7 @@
 //! `sim.zig` only sends well-formed HTTP, so the parser's behavior
 //! under malformed input is not otherwise covered.
 //!
-//! Strategy: three input modes per iteration, weighted toward
+//! Strategy: five input modes per iteration, weighted toward
 //! adversarial-but-plausible shapes:
 //!   - `random_bytes`  — pure entropy (most reject as `.invalid`).
 //!   - `mostly_valid`  — start from a real request, mutate one byte.
@@ -16,9 +16,13 @@
 //!     refused when one part breaks its rule, else read whole, its body
 //!     and whether its connection is kept the model's. Without it the
 //!     removal of any of those rules passed every mode here.
+//!   - `too_large`     — a request over one of the limits (its body's
+//!     stated length, its address, its headers), well formed or with one
+//!     rule broken. Its verdict is known: which limit and who asked, or
+//!     refused as malformed.
 //!
 //! Invariants asserted:
-//!   - `parse_request` returns one of three enum variants — must not
+//!   - `parse_request` returns one of its enum's variants — must not
 //!     panic, infinite-loop, or return out-of-bounds slices.
 //!   - For `.complete`: `total_len <= buf.len`, body length matches
 //!     advertised Content-Length, slices live inside the input buffer.
@@ -50,7 +54,7 @@ const PRNG = stdx.PRNG;
 
 const log = std.log.scoped(.fuzz);
 
-const Mode = enum { random_bytes, mostly_valid, boundary, ruled };
+const Mode = enum { random_bytes, mostly_valid, boundary, ruled, too_large };
 
 /// The fixed shapes of `.boundary`; two generated ones follow them.
 const fixtures_count = 14;
@@ -195,6 +199,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
     var expectations_checked: u64 = 0;
     // None broken, then each rule but `connection_unbalanced`, which breaks none.
     var ruled_counts = [_]u64{0} ** @typeInfo(Rule).@"enum".fields.len;
+    // Each limit, and last those malformed as well.
+    var over_counts = [_]u64{0} ** (std.enums.values(http.TooLarge.Limit).len + 1);
 
     for (0..events_max) |_| {
         const mode_roll = prng.range_inclusive(u32, 0, 99);
@@ -202,23 +208,36 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
             .random_bytes
         else if (mode_roll < 65)
             .mostly_valid
-        else if (mode_roll < 80)
+        else if (mode_roll < 75)
             .boundary
+        else if (mode_roll < 90)
+            .ruled
         else
-            .ruled;
+            .too_large;
 
         var expected: ?Expected = null;
         var ruled: Ruled = undefined;
-        const len = if (mode == .ruled)
-            ruled_generate(&prng, &buf, &ruled)
-        else
-            generate(allocator, &prng, mode, &buf, &expected);
+        var over: ?http.TooLarge = null;
+        const len = switch (mode) {
+            .ruled => ruled_generate(&prng, &buf, &ruled),
+            .too_large => over_generate(&prng, &buf, &over),
+            else => generate(allocator, &prng, mode, &buf, &expected),
+        };
         const input = buf[0..len];
 
         const result = http.parse_request(input, app.request_body_max);
         if (mode == .ruled) {
             ruled_check(input, &ruled, result);
             ruled_counts[if (ruled.broken) |rule| @intFromEnum(rule) + 1 else 0] += 1;
+        }
+        if (mode == .too_large) {
+            if (over) |too_large| {
+                assert(std.meta.eql(result.too_large, too_large));
+                over_counts[@intFromEnum(too_large.limit)] += 1;
+            } else {
+                assert(result == .invalid);
+                over_counts[over_counts.len - 1] += 1;
+            }
         }
         switch (result) {
             .complete => |c| {
@@ -259,6 +278,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
                 if (Server.native_route(c.method, c.path) != null) routes_matched += 1;
             },
             .invalid => invalids += 1,
+            .too_large => |too_large| over_check(input, too_large),
             .incomplete => incompletes += 1,
         }
 
@@ -284,11 +304,139 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(routes_matched > 0);
         assert(expectations_checked > 0);
     }
-    // A fifth of the events are ruled, each of seven outcomes about as
-    // likely as another: by 2,000 events, each was seen about 50 times.
+    // Of 100 events 15 are ruled, each of seven outcomes about as likely
+    // as another, and 10 too large, each of four about as likely: by
+    // 2,000 events, each was seen about 40 times.
     if (events_max >= 2_000) {
         for (ruled_counts) |count| assert(count > 0);
+        for (over_counts) |count| assert(count > 0);
     }
+}
+
+/// What holds of any request the parser says is over a limit.
+fn over_check(input: []const u8, too_large: http.TooLarge) void {
+    switch (too_large.limit) {
+        .body => {
+            assert(too_large.body_len > app.request_body_max);
+            assert(!too_large.head);
+            assert(too_large.engine != null);
+        },
+        .address, .headers => {
+            assert(too_large.body_len == 0);
+            assert(input.len >= http.max_header_size);
+            const window = input[0..http.max_header_size];
+            assert(std.mem.indexOf(u8, window, "\r\n\r\n") == null);
+            assert(too_large.engine != false);
+        },
+    }
+    // Never said of a request whose end two readers may see apart.
+    const transfer = std.ascii.indexOfIgnoreCase(input, "\nTransfer-Encoding:");
+    const line = transfer orelse return;
+    const line_end = std.mem.indexOfPos(u8, input, line + 1, "\r\n") orelse return;
+    assert(line_end + 2 > http.max_header_size);
+}
+
+/// A request over one limit. `over` is what the parser must say of it;
+/// null when a rule of the parser's is broken too, which is `.invalid`.
+fn over_generate(prng: *PRNG, out: []u8, over: *?http.TooLarge) usize {
+    var stream = std.io.fixedBufferStream(out);
+    const writer = stream.writer();
+    const limit = prng.enum_uniform(http.TooLarge.Limit);
+    const malformed = prng.chance(PRNG.ratio(1, 4));
+    // Its place in the lines: before the long header, after it, nowhere.
+    const engine: enum { none, before, after } = switch (prng.int_inclusive(u8, 2)) {
+        0 => .none,
+        1 => .before,
+        2 => .after,
+        else => unreachable,
+    };
+    const engine_line = "KISSLY-Request: 000000000000000000000000000000ff 7\r\n";
+    const head = limit != .body and prng.chance(PRNG.ratio(1, 4));
+    const broken_lines = [_][]const u8{
+        "Transfer-Encoding: chunked\r\n", "No colon\r\n",          "Bad name: x\r\n",
+        "X: a\x00b\r\n",                  "X-Folded: a\r\n b\r\n", ": x\r\n",
+    };
+    const broken_line = broken_lines[prng.index(&broken_lines)];
+
+    if (limit == .body) {
+        writer.writeAll(if (prng.boolean()) "POST" else "PUT") catch unreachable;
+        writer.writeAll(" /products HTTP/1.1\r\n") catch unreachable;
+        if (engine == .before) writer.writeAll(engine_line) catch unreachable;
+        const body_len = over_content_length_write(prng, writer);
+        if (engine == .after) writer.writeAll(engine_line) catch unreachable;
+        if (malformed) writer.writeAll(broken_line) catch unreachable;
+        writer.writeAll("\r\n") catch unreachable;
+        for (0..prng.int_inclusive(u32, 64)) |_| writer.writeByte('b') catch unreachable;
+        over.* = if (malformed) null else .{
+            .limit = .body,
+            .body_len = body_len,
+            .head = false,
+            .engine = engine != .none,
+        };
+        return stream.getWritten().len;
+    }
+
+    const method_names = methods ++ [_][]const u8{"HEAD"};
+    writer.writeAll(if (head) "HEAD" else method_names[prng.index(&methods)]) catch unreachable;
+    writer.writeAll(" /search?q=") catch unreachable;
+    // Its line at most or over half the headers' limit, and the whole
+    // past it. `line_rest`: what a line holds beside the address's tail.
+    const half = http.max_header_size / 2;
+    const line_rest = " HTTP/1.1".len;
+    const used = stream.getWritten().len + line_rest;
+    const line_len = switch (limit) {
+        .address => prng.range_inclusive(usize, half + 1, http.max_header_size + 100),
+        .headers => prng.range_inclusive(usize, used, half),
+        .body => unreachable,
+    };
+    for (used..line_len) |_| writer.writeByte('q') catch unreachable;
+    writer.writeAll(" HTTP/1.1\r\n") catch unreachable;
+    if (engine == .before) writer.writeAll(engine_line) catch unreachable;
+    const engine_seen = engine == .before and
+        stream.getWritten().len <= http.max_header_size;
+    if (malformed) writer.writeAll(broken_line) catch unreachable;
+    // Past the window, a broken line is one nobody read.
+    const malformed_seen = malformed and stream.getWritten().len <= http.max_header_size;
+    writer.writeAll("Cookie: ") catch unreachable;
+    while (stream.getWritten().len < http.max_header_size) writer.writeByte('c') catch unreachable;
+    writer.writeAll("\r\n") catch unreachable;
+    if (engine == .after) writer.writeAll(engine_line) catch unreachable;
+    writer.writeAll("\r\n") catch unreachable;
+    if (malformed_seen) {
+        over.* = null;
+    } else {
+        over.* = .{
+            .limit = limit,
+            .body_len = 0,
+            .head = head,
+            .engine = if (engine_seen) true else null,
+        };
+    }
+    // Cut anywhere past the window: the parser reads no further.
+    return prng.range_inclusive(usize, http.max_header_size, stream.getWritten().len);
+}
+
+/// A `Content-Length` over the project's limit, sent once or twice the
+/// same; the length the parser must read.
+fn over_content_length_write(prng: *PRNG, writer: anytype) u32 {
+    const u32_max: u64 = std.math.maxInt(u32);
+    const length: u64 = switch (prng.int_inclusive(u8, 4)) {
+        0 => app.request_body_max + 1,
+        1 => prng.range_inclusive(u64, app.request_body_max + 1, u32_max),
+        // Round the most a u32 holds.
+        2 => prng.range_inclusive(u64, u32_max - 2, u32_max + 9),
+        // Past ten digits; one past a u64, below.
+        3, 4 => prng.range_inclusive(u64, 10_000_000_000, std.math.maxInt(u64)),
+        else => unreachable,
+    };
+    const nines = if (length > u32_max) prng.int_inclusive(usize, 40) else 0;
+    for (0..prng.range_inclusive(u8, 1, 2)) |_| {
+        writer.print("Content-Length: {d}{s}\r\n", .{
+            length,
+            ("9" ** 40)[0..nines],
+        }) catch unreachable;
+    }
+    return @intCast(@min(length, u32_max));
 }
 
 /// A rule of the parser a `ruled` request may break, one at a time.
@@ -471,7 +619,8 @@ fn ruled_content_length_write(prng: *PRNG, writer: anytype, body_len: u32, broke
             0 => writer.print("Content-Length: +{s}\r\n", .{length}) catch unreachable,
             1 => writer.print("Content-Length: -{s}\r\n", .{length}) catch unreachable,
             2 => writer.print("Content-Length: {s}x\r\n", .{length}) catch unreachable,
-            3 => writer.writeAll("Content-Length: 99999999999\r\n") catch unreachable,
+            // A small number written with more digits than one has.
+            3 => writer.print("Content-Length: 0000000000{s}\r\n", .{length}) catch unreachable,
             4 => writer.writeAll("Content-Length:\r\n") catch unreachable,
             // Sent twice, differing.
             5 => writer.print("Content-Length: {s}\r\nContent-Length: {d}\r\n", .{
@@ -550,8 +699,8 @@ fn generate(
 ) usize {
     assert(expected.* == null);
     switch (mode) {
-        // Its own generator, with its own expectation: `ruled_generate`.
-        .ruled => unreachable,
+        // Their own generators, with their own expectations.
+        .ruled, .too_large => unreachable,
         .random_bytes => {
             const len = prng.range_inclusive(usize, 0, @min(out.len, 1024));
             for (out[0..len]) |*b| b.* = prng.int(u8);

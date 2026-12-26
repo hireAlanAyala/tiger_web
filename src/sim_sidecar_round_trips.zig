@@ -725,15 +725,16 @@ test "body limits: an HTTP body of request_body_max reaches the CALL whole, one 
     try std.testing.expectEqualSlices(u8, body, h.sidecar.body_seen.?);
     h.prepare_next_request();
 
-    // One byte more: the connection is closed, unanswered, and the
+    // One byte more: it is answered that it is too large, and the
     // sidecar is not asked.
     const calls_before = h.sidecar.calls_processed;
     const over = body_padded(&buf, App.request_body_max + 1);
-    const mark = marks.check("invalid HTTP");
+    const mark = marks.check("request too large: a body");
     h.io.inject_post(TestHarness.http_slot, "/products", over);
-    h.run_until(http_server_closed);
+    const refused = h.wait_response() orelse return error.TestUnexpectedResult;
     try mark.expect_hit();
-    try std.testing.expectEqual(@as(u32, 0), h.io.clients[TestHarness.http_slot].recv_len);
+    try std.testing.expectEqual(.failed, refused.failure().?);
+    try std.testing.expect(std.mem.indexOf(u8, refused.body, "At most 5,000 bytes") != null);
     try std.testing.expectEqual(calls_before, h.sidecar.calls_processed);
 }
 

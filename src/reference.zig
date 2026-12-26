@@ -322,7 +322,9 @@ pub fn value_write(writer: anytype, value: u64, unit: limits.Unit) !void {
         .bytes => {
             try grouped_write(writer, value);
             try writer.writeAll(if (value == 1) " byte" else " bytes");
-            if (value >= 1024 and value % 1024 == 0) {
+            if (value >= 1024 * 1024 and value % (1024 * 1024) == 0) {
+                try writer.print(" ({d} MiB)", .{value / (1024 * 1024)});
+            } else if (value >= 1024 and value % 1024 == 0) {
                 try writer.print(" ({d} KiB)", .{value / 1024});
             }
         },
@@ -420,6 +422,8 @@ test "reference: a limit's value as the page says it" {
         .{ 16_384, .count, "16,384" },
         .{ 4096, .bytes, "4,096 bytes (4 KiB)" },
         .{ 65_535, .bytes, "65,535 bytes" },
+        .{ 4_194_304, .bytes, "4,194,304 bytes (4 MiB)" },
+        .{ 1_049_600, .bytes, "1,049,600 bytes (1025 KiB)" },
         .{ 130_688, .bytes, "130,688 bytes" },
         .{ 500, .milliseconds, "500 ms" },
         .{ 1_000, .milliseconds, "1 second" },
