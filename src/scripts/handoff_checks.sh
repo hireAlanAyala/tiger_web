@@ -171,6 +171,30 @@ check_ruleh() {
         fail "the relaxed-done control showed no race under ThreadSanitizer: the check cannot fail"
 }
 
+# A control whose reclaim breaks the rule, `$1` its program and `$2` its
+# error output: the native code's check must stop it, with the words
+# `$3`. Whether a run meets the check depends on how its threads fall:
+# of 120 runs of each, half on four cores and half on two (2026-12-26),
+# 14 of the request control ended without meeting it and 4 of the worker
+# control waited for good, as a hand-off without its rule may. So a run
+# that does not meet it says nothing, and another is made; a check that
+# is gone is met by none.
+control_stopped() {
+    local attempt
+    for attempt in $(seq "$control_attempts_max"); do
+        timeout "$control_seconds_max" "$1" 200000 > /dev/null 2> "$2" || true
+        if grep -q "$3" "$2"; then
+            echo "stopped, run $attempt"
+            return 0
+        fi
+    done
+    return 1
+}
+# A run takes under a second. One in nine missed at worst: 20 in a row
+# is one in 10^19. At most 200 seconds, when the check is gone.
+control_attempts_max=20
+control_seconds_max=10
+
 check_native() {
     local harness=$native/test/handoff_tsan.c
     "$cc" -O2 -Wall -Wextra -Werror -pthread -I "$native" -o "$work/handoff" "$harness"
@@ -185,9 +209,8 @@ check_native() {
         fail "the native poll's hand-off under ThreadSanitizer: $(races "$work/handoff_tsan.err") races"
     # The controls: each must fail, and in the one way it can.
     echo "--- a reclaim at the cancellation (control): the finish's check must stop it"
-    timeout 120 "$work/handoff_revoke" 200000 > /dev/null 2> "$work/handoff_revoke.err" || true
-    grep -q 'FATAL: shm: a slot taken from this process before it finished' \
-        "$work/handoff_revoke.err" ||
+    control_stopped "$work/handoff_revoke" "$work/handoff_revoke.err" \
+        'FATAL: shm: a slot taken from this process before it finished' ||
         fail "the revoke control was not stopped by handoff_finish's check: the check cannot fail"
     echo "--- done loaded relaxed by the server (control): a race must be reported"
     timeout 120 "$work/handoff_relaxed" 20000 > /dev/null 2> "$work/handoff_relaxed.err" || true
@@ -206,8 +229,8 @@ check_native() {
     "$work/worker_tsan" 20000 2> "$work/worker_tsan.err" ||
         fail "the worker region under ThreadSanitizer: $(races "$work/worker_tsan.err") races"
     echo "--- a reclaim at the stop (control): the native code's check must stop it"
-    timeout 120 "$work/worker_revoke" 200000 > /dev/null 2> "$work/worker_revoke.err" || true
-    grep -q 'FATAL: shm: a .*slot taken from this process' "$work/worker_revoke.err" ||
+    control_stopped "$work/worker_revoke" "$work/worker_revoke.err" \
+        'FATAL: shm: a .*slot taken from this process' ||
         fail "the worker revoke control was not stopped by the native code's check"
     echo "--- turn loaded relaxed by the server (control): a race must be reported"
     timeout 120 "$work/worker_relaxed" 20000 > /dev/null 2> "$work/worker_relaxed.err" || true
