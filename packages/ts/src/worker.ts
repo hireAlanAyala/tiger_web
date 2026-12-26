@@ -23,6 +23,7 @@
 // `action` (action.ts), a worker's own call, is built the same
 // way.
 
+import { limitError } from "./failure.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   dispatches_per_handle_max, submitted_dispatches_max, worker_name_max, worker_args_max,
@@ -195,26 +196,28 @@ function dispatch(name: string, id: unknown, data: unknown): void {
     // The server resolves the worker's dispatch in this handle's
     // transaction, and gives the one this handle dispatches its place:
     // a second would need a place only another worker's end can free.
-    throw new Error(
+    throw limitError(new Error(
       `worker.${name}: .${scope.operation} runs for a worker's run, and dispatches at most ` +
-      `${submitted_dispatches_max} worker, in that run's place. Dispatch more from a ` +
-      `request or a cron.`);
+      `${submitted_dispatches_max} worker (submitted_dispatches_max), in that run's place. ` +
+      `Dispatch more from a request or a cron.`));
   }
   if (scope.dispatches.length >= dispatches_per_handle_max) {
-    throw new Error(
-      `worker.${name}: a handle dispatches at most ${dispatches_per_handle_max} workers`);
+    throw limitError(new Error(
+      `worker.${name}: a handle dispatches at most ${dispatches_per_handle_max} workers ` +
+      "(dispatches_per_handle_max)"));
   }
   const nameBytes = encoder.encode(name);
   if (nameBytes.length === 0 || nameBytes.length > worker_name_max) {
-    throw new Error(`worker.${name}: a worker name is 1 to ${worker_name_max} bytes`);
+    throw limitError(new Error(
+      `worker.${name}: a worker name is 1 to ${worker_name_max} bytes (worker_name_max)`));
   }
   const checked = bodyJson(data, "the data", "the worker's ctx.data");
   if ("refused" in checked) throw new Error(`worker.${name}: ${checked.refused}`);
   const bodyBytes = encoder.encode(checked.json);
   if (idSize + bodyBytes.length > worker_args_max) {
-    throw new Error(
+    throw limitError(new Error(
       `worker.${name}: the data is ${bodyBytes.length} bytes of JSON; ` +
-      `the most is ${worker_args_max - idSize}`);
+      `the most is ${worker_args_max - idSize} (worker_args_max, less the id)`));
   }
   scope.dispatches.push({ name: nameBytes, id: idBytes(id), body: bodyBytes });
 }

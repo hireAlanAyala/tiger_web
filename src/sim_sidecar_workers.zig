@@ -729,7 +729,8 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
     // id, given `{ worker, ended, data }` with the dispatched body,
     // and it commits entry 4. The run's own failure is in the failure
     // record, its text with it, and not in what the operation is given.
-    // A process whose run threw or was stopped is replaced: killed, and
+    // A process whose run threw keeps its process (the adapters'
+    // contract, 2.7). One whose run was stopped is replaced: killed, and
     // another started before it runs again. One whose connection closed
     // is killed at the close, in case it has not ended.
     var h: TestHarness = undefined;
@@ -791,9 +792,9 @@ test "worker: a run that threw, passed its deadline or lost its process: its fai
         }
         h.run_until(TestHarness.worker_lifecycle_settled);
         const kills: usize = switch (ending) {
-            .threw => 1,
-            .deadline => 2,
-            .process_closed => 3,
+            .threw => 0,
+            .deadline => 1,
+            .process_closed => 2,
         };
         try std.testing.expectEqual(kills, h.kills().len);
         h.prepare_next_request();

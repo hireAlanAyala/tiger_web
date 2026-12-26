@@ -55,6 +55,13 @@ for (const [name, value] of Object.entries(primitives.result_flags)) {
 }
 out += `} as const;\n\n`;
 
+// A failure's class, the first byte of its data (protocol 26): failure.ts.
+out += `export const FailureClass = {\n`;
+for (const [name, value] of Object.entries(primitives.failure_classes)) {
+  out += `  ${name}: ${value},\n`;
+}
+out += `} as const;\n\n`;
+
 out += `export const QueryMode = {\n`;
 for (const [name, value] of Object.entries(primitives.query_modes)) {
   out += `  ${name}: ${value},\n`;

@@ -255,7 +255,8 @@ A failed assertion throws. The request fails as any handler that throws
 does: nothing saved, the failure page, and a record whose text names the
 line, `[handle] .create_order: assertion failed (at handle
 (/app/src/create_order.ts:79:3))`. Replay throws it again, with the
-stack.
+stack. Under `tiger-web dev` the server stops at it, so that it is not
+missed, and starts again at the next save ([failures](failures.md)).
 
 It cannot be caught away: a handler that catches a failed assertion and
 goes on still fails with it. So does a worker, whose failure action then

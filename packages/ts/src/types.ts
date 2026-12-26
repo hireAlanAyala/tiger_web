@@ -357,8 +357,10 @@ export interface RenderContext<P = any> {
 /** The SDK's own checks of itself. Not the `assert` a handler imports
  *  (assert.ts), which has no message: what fails here is the
  *  framework's, or a server that does not match it, and is read by
- *  someone without this source beside them. */
-export function assert(condition: unknown, msg: string): asserts condition {
+ *  someone without this source beside them. An SDK that finds one false
+ *  has a bug, and the failure is a throw (class `threw`), never the
+ *  developer's assertion. Not exported from the package. */
+export function invariant(condition: unknown, msg: string): asserts condition {
   if (!condition) throw new Error("assertion failed: " + msg);
 }
 

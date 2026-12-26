@@ -16,9 +16,15 @@
 // in, even when the code around it catches it: the failure is kept
 // where a reach for the clock (ambient.ts) and a refused `action` call
 // (action.ts) are, and thrown again at the end.
+//
+// Its class on the wire is `assertion` (protocol 26, failure.ts): the
+// error is marked where it is made, so an error a handler made itself,
+// of any message or name, is never one. A development server
+// (`tiger-web dev`) stops at it.
 
 import { phaseFail } from "./ambient.js";
 import { runFail } from "./action.js";
+import { assertionError } from "./failure.js";
 
 /** What a failed assertion's error is named. */
 export const assertion_name = "AssertionError";
@@ -37,6 +43,7 @@ export function assert(condition: boolean): asserts condition {
   error.name = assertion_name;
   Error.captureStackTrace?.(error, assert);
   error.stack = stackFromPlace(String(error.stack));
+  assertionError(error);
   // Kept by the phase that is running, or else by the worker's run. In
   // neither (at import, in a script) it is only thrown.
   if (!phaseFail(error)) runFail(error);

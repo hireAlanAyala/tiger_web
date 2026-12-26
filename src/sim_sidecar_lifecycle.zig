@@ -7,6 +7,7 @@ const sidecar_harness = @import("sim_sidecar_harness.zig");
 const assert = std.debug.assert;
 const Crc32 = std.hash.crc.Crc32;
 const protocol = @import("framework/protocol.zig");
+const failure_record = @import("framework/failure_record.zig");
 const App = @import("app.zig");
 const SimIO = @import("sim_io.zig").SimIO;
 const build_wire_frame_into = @import("sim_io.zig").build_wire_frame_into;
@@ -1457,11 +1458,71 @@ test "worker: a worker that threw: its failure operation runs" {
         App.worker_failure(sidecar_harness.worker_operation),
         h.sidecar.submitted_handle_last.?.operation,
     );
-    // Its process is replaced before it runs again: killed, and another
-    // started, which the next run is given to.
-    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    // Its process is not replaced (the adapters' contract, 2.7): no
+    // kill, and the next run is given to the processes that were there.
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
     try h.run_worker_lifecycle(.none);
-    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+}
+
+const channels_count = @typeInfo(@FieldType(Server, "sidecar_channels")).array.len;
+
+/// The ids of the worker processes paired, in channel order.
+fn worker_processes(h: *const TestHarness) [channels_count]u64 {
+    var ids: [channels_count]u64 = @splat(0);
+    for (&h.server.sidecar_channels, 0..) |*channel, index| {
+        if (channel.ready and channel.role == .worker) ids[index] = channel.process;
+    }
+    return ids;
+}
+
+test "worker: a run that failed, of each class, keeps its process for the next run" {
+    // A throw, an assertion, a limit and a CALL not read (protocol 26):
+    // each fails its run, recorded with its class's cause, its failure
+    // operation runs, and the process that answered is the one the next
+    // run is given to. None is killed.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(16, false);
+    h.connect_sidecar();
+    h.connect_http();
+    h.connect_workers();
+    const processes = worker_processes(&h);
+    var paired: u32 = 0;
+    for (processes) |id| paired += @intFromBool(id != 0);
+    try std.testing.expect(paired > 0);
+
+    for (std.enums.values(protocol.FailureClass)) |class| {
+        try h.run_worker_lifecycle(.{ .failed = .{ .class = class, .text = "why" } });
+        try std.testing.expectEqual(
+            App.worker_failure(sidecar_harness.worker_operation),
+            h.sidecar.submitted_handle_last.?.operation,
+        );
+        try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+        try std.testing.expectEqual(processes, worker_processes(&h));
+        // Its record: the cause of its class, its kind, the text.
+        var header: failure_record.SlotHeader = undefined;
+        const cause = failure_record.Cause.of_class(class, true);
+        const target = h.failures.?.target;
+        _ = failure_record.newest_of_cause(target, 16, cause, &header) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(
+            @intFromEnum(failure_record.SlotKind.worker_run),
+            header.slot_kind,
+        );
+        try std.testing.expectEqual(@intFromEnum(failure_record.kind_of(cause)), header.kind);
+        try std.testing.expectEqualStrings("why", header.text());
+        // The failure operation is told `threw`, whatever the class
+        // (piece 10.2, C-S6): the log's format is unchanged.
+        const body = h.sidecar.submitted_handle_last.?.body();
+        try std.testing.expect(std.mem.indexOf(u8, body, "\"ended\":\"threw\"") != null);
+    }
+    // And a run that names nothing, on the same processes.
+    try h.run_worker_lifecycle(.none);
+    try std.testing.expectEqual(processes, worker_processes(&h));
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
 }
 
 // =====================================================================

@@ -3195,6 +3195,37 @@ pub fn worker_answer_maybe(env: *Env) void {
     }
 }
 
+/// `text` after a class drawn (protocol 26), in a buffer of its own:
+/// cut a little past what the server reads of a text
+/// (`protocol.failure_text_max`), which it cuts there.
+fn failure_classed(env: *Env, text_drawn: []const u8) []const u8 {
+    const static = struct {
+        var buf: [1 + protocol.failure_text_max + 64]u8 = undefined;
+    };
+    const text = text_drawn[0..@min(text_drawn.len, static.buf.len - 1)];
+    static.buf[0] = @intFromEnum(env.prng.enum_uniform(protocol.FailureClass));
+    stdx.copy_disjoint(.exact, u8, static.buf[1..][0..text.len], text);
+    return static.buf[0 .. 1 + text.len];
+}
+
+/// A failure's data (protocol 26), of a class drawn: its class byte,
+/// then its text. On a server that is no development server
+/// (`failure_development` null, as here) every class fails its CALL and
+/// nothing more: the process takes its next.
+pub fn failure_data(env: *Env) []const u8 {
+    const datas = [_][]const u8{
+        "\x01the handler threw",
+        "\x02",
+        "\x03[handle] .x: more than writes_max (21) writes",
+        "\x04a CALL's seed is all zeros",
+    };
+    comptime assert(datas.len == std.enums.values(protocol.FailureClass).len);
+    const data = datas[env.prng.index(&datas)];
+    assert(protocol.parse_failure(data) != null);
+    assert(env.server.failure_development == null);
+    return data;
+}
+
 fn worker_answer_run(env: *Env, index: u8, call: shm_process.Call) void {
     const dispatch = &env.server.worker_dispatch;
     const entry = &dispatch.entries[index];
@@ -3207,7 +3238,12 @@ fn worker_answer_run(env: *Env, index: u8, call: shm_process.Call) void {
     var payload: [protocol.worker_result_payload_max]u8 = undefined;
     const choice = env.prng.int_inclusive(u8, 4);
     var result: protocol.WorkerResult = .none;
-    if (choice == 0) result = .{ .threw = "worker failed" };
+    // A failure of any class (protocol 26): its process takes the next
+    // run (it is not replaced).
+    if (choice == 0) result = .{ .failed = .{
+        .class = env.prng.enum_uniform(protocol.FailureClass),
+        .text = "worker failed",
+    } };
     if (choice > 0 and choice <= 2 and named.len > 0) {
         result = .{ .named = .{
             .operation = @intFromEnum(named[env.prng.index(named)]),
@@ -3245,7 +3281,7 @@ fn worker_answer_run(env: *Env, index: u8, call: shm_process.Call) void {
         switch (result) {
             .none => assert(pending.end == .none),
             .named => assert(pending.end == .named),
-            .threw => assert(pending.end == .failed and pending.end.failed.ended == .threw),
+            .failed => assert(pending.end == .failed and pending.end.failed.ended == .threw),
         }
     } else {
         // Resolved by its own entry 3, which names it: only a run that
@@ -3256,7 +3292,7 @@ fn worker_answer_run(env: *Env, index: u8, call: shm_process.Call) void {
     switch (result) {
         .none => env.stats.runs_none += 1,
         .named => env.stats.runs_named += 1,
-        .threw => env.stats.runs_threw += 1,
+        .failed => env.stats.runs_threw += 1,
     }
 }
 
@@ -3527,7 +3563,7 @@ fn submitted_prefetch_answer(env: *Env, call: Call) void {
 
     const before = snapshot(env);
     const flag: protocol.ResultFlag = if (threw) .failure else .success;
-    result_write(env, call, @intFromEnum(flag), "\x00\x00");
+    result_write(env, call, @intFromEnum(flag), if (threw) failure_data(env) else "\x00\x00");
     env.server.poll();
     const killed = kills_take(env);
     assert(!killed);
@@ -3884,8 +3920,19 @@ fn entry_header(entry: []const u8) wal_mod.EntryHeader {
     return std.mem.bytesToValue(wal_mod.EntryHeader, entry[0..@sizeOf(wal_mod.EntryHeader)]);
 }
 
-fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answered: Answered) void {
+fn result_check(
+    env: *Env,
+    call: Call,
+    flag: FlagMode,
+    data_drawn: []const u8,
+    answered: Answered,
+) void {
     env.stats.results += 1;
+    // A failure's data begins with its class (protocol 26): a class
+    // drawn, before what was drawn for its text. Each class fails its
+    // CALL alike here, the process taking its next; a failure with no
+    // class is a violation, the simulator's (`sim_sidecar_failures.zig`).
+    const data = if (flag == .failure) failure_classed(env, data_drawn) else data_drawn;
     if (flag == .unreadable) {
         // Finished (`done = g`) and not a RESULT: refused at once, as a
         // violation (rule H: there is nothing to wait for).

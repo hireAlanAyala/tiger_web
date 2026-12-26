@@ -13,7 +13,7 @@ import { params_max } from "./answer.js";
 import { cell_value_max } from "./protocol_generated.js";
 import { notAsync, settleIgnored, thenable } from "./synchronous.js";
 import { phaseRun } from "./ambient.js";
-import { assert, type DispatchOrder, type Random } from "./types.js";
+import { invariant as assert, type DispatchOrder, type Random } from "./types.js";
 
 export interface RouteEntry {
   method: string;

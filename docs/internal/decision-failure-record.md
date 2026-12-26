@@ -197,11 +197,12 @@ gives up names a cause; `kind_of` maps each to its kind.
 
 | Cause | Kind | Where |
 |---|---|---|
-| `sidecar_failed` | application | the sidecar answered with the failure flag (a handler threw) |
+| `sidecar_failed` | application | the sidecar answered with the failure flag, class `threw` (a handler threw); before protocol 26, any failure it answered |
+| `sidecar_assertion` | application | the sidecar answered with the failure flag, class `assertion` (the SDK's `assert` not given true, caught or not), for a phase or a worker's run; it stops a server started with `--failures-on-page` once recorded (added 2026-12-25, protocol 26) |
 | `query_failed` | application | a prefetch query failed |
 | `query_several_rows` | application | a prefetch's query for one row (`db.query`) found a second; its text names the query's key and its SQL (added 2026-12-25) |
 | `write_failed` | application | a handler's write failed (a constraint, SQL SQLite cannot run); rolled back; its text names the constraint |
-| `worker_failed` | application | a worker's run threw |
+| `worker_failed` | application | a worker's run threw (class `threw`; before protocol 26, any failure it answered) |
 | `refusal_unkept` | application | a handle refused (a status not `ok`) with writes or dispatches and no `keep: true`; none applied (added 2026-12-22) |
 | `status_unknown` | application | a handle returned a status the build did not read in it (`App.operation_statuses`); none of its answer applied, its render not run; its text names the status (added 2026-12-25) |
 | `get_writes` | application | a GET's handle answered writes, dispatches or a session change; none applied; its text says which (added 2026-12-25) |
@@ -211,8 +212,10 @@ gives up names a cause; `kind_of` maps each to its kind.
 | `worker_result_too_large` | limit | a worker's result over `worker_result_max` |
 | `worker_queries_too_many` | limit | a worker asked more than `worker_queries_max` queries |
 | `worker_deadline` | limit | a worker's run passed its own timeout |
+| `sidecar_limit` | limit | the sidecar answered with the failure flag, class `limit` (its SDK refused a limit at the call; the text names it), for a phase or a worker's run (added 2026-12-25, protocol 26) |
 | `items_undeliverable` | limit | a render's list held a js or signals item, to a request that came without the page's script (a Datastar request, or a navigation of a page that is not the engine's: a form or a link with no script, another program), which cannot carry one; refused before the commit, nothing applied; a navigation's page says it needs its script (added 2026-12-23) |
-| `answer_violation` | protocol | an answer that breaks the protocol |
+| `answer_violation` | protocol | an answer that breaks the protocol (since protocol 26, a failure with no class among them) |
+| `sidecar_call_unreadable` | protocol | the sidecar answered with the failure flag, class `call_unreadable` (its SDK could not read the CALL, and ran no handler), for a phase or a worker's run (added 2026-12-25, protocol 26) |
 | `commit_failed` | infrastructure | a revocation or the log's marker not written |
 | `no_room` | infrastructure | no room now (pending index, large response buffers) |
 | `no_log` | infrastructure | a dispatch with no log to record it |
@@ -225,6 +228,21 @@ gives up names a cause; `kind_of` maps each to its kind.
 A RESULT that names an operation that does not exist, or one the
 worker's source does not name, is `answer_violation`, the run's
 failure: no cause of its own was needed.
+
+A failure the sidecar answered carries its class since protocol 26
+(`protocol.FailureClass`): the record keeps it as the cause
+(`Cause.of_class`; a throw keeps `sidecar_failed` and `worker_failed`),
+so the slot header's format did not change. The failure text is the
+text after the class byte, at most `failure_text_max`. The answer frame
+a record keeps is read by the record's own `protocol_version`
+(`failures_command.answer_decode`): a record of protocol 25 or before
+has no class byte, and its first byte is its text's. A worker's failure
+operation is told `ended: "threw"` for every class: the class is the
+record's alone, so the log's format did not change either. No class
+costs its process: a request process takes its next CALL, and a worker
+process its next run; only a run the server stopped, or whose answer
+broke the protocol, has its process replaced
+(`server_workers.zig`, `runs_answered_take`).
 
 ## What is recorded
 

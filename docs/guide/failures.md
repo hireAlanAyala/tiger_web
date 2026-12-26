@@ -104,6 +104,28 @@ The cause's word in brackets says whose problem it is:
 | `infrastructure` | The server or the machine: no sidecar, no answer in time, no room, a process that ended |
 | `protocol` | An answer no correct sidecar gives: a bug in the SDK, not in your code |
 
+When your handlers' SDK answered with a failure, the cause says what
+kind it was. The SDK tells the server, with every failure, which of
+four it is; `tiger-web failures` shows it as `class`:
+
+| Cause | Class | What happened |
+|---|---|---|
+| `sidecar_failed` (a worker's run: `worker_failed`) | `threw` | Your code threw, whatever it threw |
+| `sidecar_assertion` | `assertion` | An `assert` in your code was not given `true`, caught or not. Its text says where |
+| `sidecar_limit` | `limit` | Your code passed a limit at the call that passed it: a 22nd write, a page too large, data past what a worker may name. Its text names the limit (`reference-limits.md`) |
+| `sidecar_call_unreadable` | `call_unreadable` | The SDK could not read what the server sent it, and ran none of your code: a bug in the SDK or the server |
+
+None of them costs your handlers' process: it takes the next request
+as if this one had not failed. A record written before protocol 26 has
+no class: `failures` says so, and its `sidecar_failed` was any of them.
+
+Under `tiger-web dev` an assertion stops the server, so that it is not
+missed: its record is written, the failure page is sent, then the
+server exits, and `dev` prints the record's text (where the assertion
+is) and starts the server again when you next save a file. A worker's
+assertion stops it too. A server you deploy never stops for one: the
+request fails, as for a throw.
+
 A write the database refused (a `CHECK` or `UNIQUE` constraint, SQL it
 cannot run) is `write_failed`, the application's. Its record says what
 the database said, which write it was and its SQL:

@@ -26,7 +26,7 @@ import { assert } from "../src/assert.ts";
 import { crcFrame } from "../src/shm_layout.ts";
 import { shmAddon } from "../src/shm_client.ts";
 import {
-  buildCallFrame, HandoffRegion, ResultFlag, worker_queries_max, worker_result_max,
+  buildCallFrame, FailureClass, HandoffRegion, ResultFlag, worker_queries_max, worker_result_max,
 } from "../src/protocol_generated.ts";
 
 let failed = 0;
@@ -91,6 +91,10 @@ const workerFunctions: Record<string, any> = Object.assign(Object.create(null), 
       try { assert(ctx.data.amount > 0); } catch { /* the worker goes on */ }
       action.note_sent(ctx.id, {});
     },
+    timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
+  },
+  too_much: {
+    fn: async (ctx: any) => { action.note_sent(ctx.id, { text: "x".repeat(worker_result_max) }); },
     timeout_ms: 30_000, failed: "note_failed", operations: ["note_sent"],
   },
   returns: {
@@ -356,8 +360,9 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
 }
 
 // --- What else a run can end as: nothing named, a throw, a value
-// returned. A run that ended cleanly leaves its process to run the next;
-// each failure is on a process of its own, which runs nothing after it.
+// returned. A run that ended, failed or not, leaves its process to run
+// the next (`a process after a run that failed`, below); here each is
+// on a process of its own. A failure's RESULT is [flag][class][text].
 {
   console.log("other ends of a run:");
   const { region, host } = regionWithHost();
@@ -374,33 +379,38 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
   check("and it does", named !== null && named[0] === ResultFlag.success &&
     named.readUInt16BE(1) === 3 && !host.spent);
 
-  const failures: Array<[string, bigint, string, string, (text: string) => boolean]> = [
-    ["threw: failure, then what it threw", 43n, "boom", "{}",
+  type Class = keyof typeof FailureClass;
+  const failures: Array<[string, bigint, string, string, Class, (text: string) => boolean]> = [
+    ["threw: failure, class threw, then what it threw", 43n, "boom", "{}", "threw",
       (text) => text === "the provider is down"],
-    ["a failed assertion it caught: a failure, naming the line, and no action", 52n, "asserts",
-      "{\"amount\":0}", (text) => /^assertion failed \(at .*worker_host_test\.ts:\d+:\d+\)?\)$/
-        .test(text)],
-    ["returned a value: a failure", 44n, "returns", "{}",
+    ["returned a value: a failure", 44n, "returns", "{}", "threw",
       (text) => text.includes("a worker returns nothing")],
-    ["data that is not an object: a failure", 45n, "quiet", "[1]",
+    ["data that is not an object: a CALL not read", 45n, "quiet", "[1]", "call_unreadable",
       (text) => text === "the CALL of .quiet has data that is not an object"],
     ["a query given undefined: a failure, naming the value and the SQL", 49n, "misspelt",
-      "{\"id\":5}", (text) => text === "db.query: ?1 is undefined, as a misspelt name is; write " +
-        "null if empty is meant. The SQL: SELECT n FROM t WHERE id = ?1"],
+      "{\"id\":5}", "threw", (text) => text === "db.query: ?1 is undefined, as a misspelt name " +
+        "is; write null if empty is meant. The SQL: SELECT n FROM t WHERE id = ?1"],
     ["an action named with undefined in its data: a failure", 50n, "names_undefined",
-      "{\"at\":5}", (text) => text === "action.note_sent: the data's at is undefined, which JSON " +
-        "cannot carry; write null if empty is meant"],
+      "{\"at\":5}", "threw", (text) => text === "action.note_sent: the data's at is undefined, " +
+        "which JSON cannot carry; write null if empty is meant"],
     ["a call that lost the run's scope, swallowed: a failure, not none", 48n, "lost", "{}",
-      (text) => text.startsWith("action.note_sent: the worker .lost is running, but this " +
-        "call lost its run")],
+      "threw", (text) => text.startsWith("action.note_sent: the worker .lost is running, but " +
+        "this call lost its run")],
+    ["a failed assertion it caught: class assertion, naming the line, and no action", 52n,
+      "asserts", "{\"amount\":0}", "assertion",
+      (text) => /^assertion failed \(at .*worker_host_test\.ts:\d+:\d+\)?\)$/.test(text)],
+    ["an action's data past its limit: class limit, the limit named", 53n, "too_much", "{}",
+      "limit", (text) => text.includes("(worker_result_max)")],
   ];
-  for (const [what, requestId, name, data, textOk] of failures) {
+  for (const [what, requestId, name, data, failureClass, textOk] of failures) {
     const { region, host } = regionWithHost();
     dispatch(region, 0, mine, requestId, name, data);
     await pump(host, () => !host.running && resultOf(region, 0, requestId) !== null);
     const result = resultOf(region, 0, requestId);
-    const text = result === null ? "" : decoder.decode(result.subarray(1));
-    check(what, result !== null && result[0] === ResultFlag.failure && textOk(text), text);
+    const text = result === null ? "" : decoder.decode(result.subarray(2));
+    check(what, result !== null && result[0] === ResultFlag.failure &&
+      result[1] === FailureClass[failureClass] && textOk(text),
+      `${result?.[1]} ${text}`);
   }
   {
     const { region, host } = regionWithHost();
@@ -409,33 +419,44 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
     check("a refused query's stack starts at the worker's line",
       String(seen.line).includes("worker_host_test.ts"), String(seen.line));
   }
-  check("and it is reported", reported.includes("[worker] .boom failed: the provider is down"),
+  check("and it is reported, with its class",
+    reported.includes("[worker] .boom failed (threw): the provider is down"),
     String(reported.at(-1)));
 }
 
-// --- A run that failed: its process runs nothing more, and is spent
-// (its loop exits) once the server has taken the RESULT, which it shows
-// by reclaiming the slot.
+// --- A run that failed, of any class, costs its process nothing: the
+// same process takes the next run, in the same slot or another, and is
+// never spent (the adapters' contract, 2.7). Only a run the server
+// stopped spends it (below).
 {
   console.log("a process after a run that failed:");
   const { region, host } = regionWithHost();
-  dispatch(region, 0, mine, 80n, "boom", "{}");
-  await pump(host, () => !host.running && resultOf(region, 0, 80n) !== null);
-  check("not spent while the server has not taken the RESULT", !host.spent);
-  dispatch(region, 1, mine, 81n, "quiet", "{}");
-  check("a CALL meanwhile is not run", !host.poll() && !host.running &&
-    answerOf(region, 1) === null && word(region, 1, HandoffRegion.done) === 0n);
-  reclaim(region, 0);
-  check("spent once the slot is reclaimed", host.spent);
-
-  // The server gave the slot to this process again, for another run,
-  // before it saw the process go: the RESULT was taken all the same.
-  const again = regionWithHost();
-  dispatch(again.region, 0, mine, 82n, "boom", "{}");
-  await pump(again.host, () => !again.host.running && resultOf(again.region, 0, 82n) !== null);
-  dispatch(again.region, 0, mine, 83n, "quiet", "{}");
-  check("spent once the slot holds another assignment", again.host.spent &&
-    !again.host.poll() && !again.host.running);
+  const ends: Array<[string, string, string, Class]> = [
+    ["a throw", "boom", "{}", "threw"],
+    ["an assertion", "asserts", "{\"amount\":0}", "assertion"],
+    ["a limit", "too_much", "{}", "limit"],
+    ["a CALL it could not read", "quiet", "[1]", "call_unreadable"],
+  ];
+  let requestId = 80n;
+  for (const [what, name, data, failureClass] of ends) {
+    dispatch(region, 0, mine, requestId, name, data);
+    await pump(host, () => !host.running && resultOf(region, 0, requestId) !== null);
+    const failure = resultOf(region, 0, requestId);
+    check(`${what}: failed, class ${failureClass}`, failure !== null &&
+      failure[0] === ResultFlag.failure && failure[1] === FailureClass[failureClass]);
+    check(`${what}: not spent`, !host.spent);
+    reclaim(region, 0);
+    check(`${what}: not spent once the slot is reclaimed`, !host.spent);
+    // The next run, in the other slot: the same process answers it.
+    dispatch(region, 1, mine, requestId + 1n, "send_note", "{\"at\":9}");
+    await pump(host, () => !host.running && resultOf(region, 1, requestId + 1n) !== null);
+    const next = resultOf(region, 1, requestId + 1n);
+    check(`${what}: the same process answers the next run`, next !== null &&
+      next[0] === ResultFlag.success && next.readUInt16BE(1) === 3 && !host.spent,
+      String(next?.toString("hex")));
+    reclaim(region, 1);
+    requestId += 2n;
+  }
 }
 
 // --- A failure's text is cut to what a RESULT carries.
@@ -448,8 +469,8 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
   dispatch(region, 0, mine, 46n, "long", "{}");
   await pump(host, () => !host.running && resultOf(region, 0, 46n) !== null);
   const cut = resultOf(region, 0, 46n);
-  check("a long failure is cut to worker_result_max bytes",
-    cut !== null && cut.length === 1 + worker_result_max, String(cut?.length));
+  check("a long failure is cut to worker_result_max bytes, after its class",
+    cut !== null && cut.length === 2 + worker_result_max, String(cut?.length));
 }
 
 // --- A run's queries go over its slot, in turns: a QUERY under
@@ -485,9 +506,9 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
   await pump(host, () => !host.running && resultOf(region, 1, 52n) !== null,
     { region, slot: 1, queries: [] });
   const result = resultOf(region, 1, 52n);
-  const text = result === null ? "" : decoder.decode(result.subarray(1));
+  const text = result === null ? "" : decoder.decode(result.subarray(2));
   check("a column the query did not return fails the run, naming the query",
-    result !== null && result[0] === ResultFlag.failure &&
+    result !== null && result[0] === ResultFlag.failure && result[1] === FailureClass.threw &&
       text === 'a row of `SELECT n FROM t` has no column "nn"; it has n', text);
 }
 
@@ -592,7 +613,8 @@ function resultOf(region: Region, slot: number, requestId: bigint): Buffer | nul
   check(`${worker_queries_max} queries sent, and no more`, queries.length === worker_queries_max,
     String(queries.length));
   check("the one past them is refused", String(seen.past) ===
-    `db.queryAll: a worker may make ${worker_queries_max} queries, and this one has`,
+    `db.queryAll: a worker may make ${worker_queries_max} queries (worker_queries_max), and ` +
+    "this one has",
     String(seen.past));
 }
 
