@@ -21,6 +21,8 @@ import {
 } from "../src/protocol_generated.ts";
 import { crcFrame } from "../src/shm_layout.ts";
 import { workerResultEncode } from "../src/worker_host.ts";
+import { failureDataWrite, type FailureClassName } from "../src/failure.ts";
+import { FailureClass } from "../src/protocol_generated.ts";
 import type { CapturedQuery } from "../src/prefetch_capture.ts";
 import type { Dispatch } from "../src/worker.ts";
 import type { RenderItem } from "../src/items.ts";
@@ -186,15 +188,24 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
   }
 
   const itemKinds = Object.fromEntries(Object.entries(ItemKind).map(([k, v]) => [v, k]));
+  const failureClassNames = Object.fromEntries(Object.entries(FailureClass).map(([k, v]) =>
+    [v, k as FailureClassName]));
   const sessions = ["none", "signIn", "signOut", "revoke", "revokeSignIn"] as const;
   /** The answer's data written by this SDK's encoder, from the fields. */
   function answerEncode(frame: Frame, named: Map<string, Field>, out: Uint8Array): number | null {
     const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
     const flag = named.get("flag")!.value;
-    if (frame.answers === "worker" && flag === ResultFlag.failure) {
-      return workerResultEncode(out, 0, { kind: "threw", text: bytesOf(named, "failure.text") });
+    // A failure, [class][text] (protocol 26): the worker host's writer,
+    // and the request sidecar's (failure.ts), each the same bytes.
+    if (flag === ResultFlag.failure) {
+      const failureClass = failureClassNames[named.get("failure.class")!.value];
+      const text = bytesOf(named, "failure.text");
+      if (frame.answers === "worker") {
+        return workerResultEncode(out, 0, { kind: "failed", failureClass, text });
+      }
+      return failureDataWrite(out, 0, failureClass, text);
     }
-    if (flag === ResultFlag.failure || flag === ResultFlag.route_declined) return null;
+    if (flag === ResultFlag.route_declined) return null;
     if (named.has("route_result.operation")) {
       const { queries, keys } = queriesOf(named, "route_result.declarations");
       return routeAnswerEncode(out, dv, "op", named.get("route_result.operation")!.value,

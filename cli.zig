@@ -609,12 +609,22 @@ const DevProcesses = struct {
     }
 
     /// A server that stopped on its own has found something wrong, and
-    /// the reason is on stderr above. It is not restarted: `dev` ends.
+    /// the reason is on stderr above. It is not restarted: `dev` ends;
+    /// but for an assertion (`failure_record.assertion_stop_exit_code`,
+    /// piece 9.5): its record says where it is, and the server starts
+    /// again at the next save (`dev_reload` with no server).
     fn server_check(dev: *DevProcesses) !void {
         if (dev.server == null) return; // `start_or_wait`.
         const exit_code = dev.server.?.check_exited() orelse return;
         dev.server.?.remove_leftovers();
         dev.server = null;
+        dev.starting = null;
+        if (exit_code == failure_record.assertion_stop_exit_code) {
+            assertion_say(dev.gpa, dev.db_name);
+            stderr.print("{s}[server]{s}  stopped at an assertion. Waiting for the next " ++
+                "save\n", .{ color("\x1b[31m"), color("\x1b[0m") }) catch {};
+            return;
+        }
         stderr.print("{s}[server]{s}  exited (code {d})\n", .{
             color("\x1b[31m"), color("\x1b[0m"), exit_code,
         }) catch {};
@@ -997,6 +1007,35 @@ fn dev_watch_loop(
 
 const Reloaded = enum { sidecar, server_and_sidecar };
 
+/// The newest assertion's record in `<db>.failures`, said: its action,
+/// its reference and its text, which says where the assertion is. A file
+/// that cannot be read says nothing more than the server's log above.
+fn assertion_say(gpa: std.mem.Allocator, db_name: []const u8) void {
+    const path = std.fmt.allocPrintZ(gpa, "{s}.failures", .{db_name}) catch return;
+    defer gpa.free(path);
+
+    const file = std.fs.cwd().openFileZ(path, .{}) catch return;
+    defer file.close();
+
+    const source: failure_record.Target = .{ .file = file.handle };
+    const file_header = failure_record.file_header_read(source) orelse return;
+    var header: failure_record.SlotHeader = undefined;
+    _ = failure_record.newest_of_cause(
+        source,
+        file_header.slot_count,
+        .sidecar_assertion,
+        &header,
+    ) orelse return;
+    stderr.print("{s}[server]{s}  assertion failed: {}\n" ++
+        "           tiger-web failures {s} {x:0>32}\n", .{
+        color("\x1b[31m"),
+        color("\x1b[0m"),
+        std.zig.fmtEscapes(header.text()),
+        db_name,
+        header.reference,
+    }) catch {};
+}
+
 /// A source file changed. Rescan, and sort the change by what it did
 /// to the project file the server is compiled with:
 ///
@@ -1291,6 +1330,7 @@ const package_files = .{
         @embedFile("packages/ts/src/synchronous.ts"),
     },
     .{ "node_modules/tigerweb-node/src/answer.ts", @embedFile("packages/ts/src/answer.ts") },
+    .{ "node_modules/tigerweb-node/src/failure.ts", @embedFile("packages/ts/src/failure.ts") },
     .{ "node_modules/tigerweb-node/src/items.ts", @embedFile("packages/ts/src/items.ts") },
     .{ "node_modules/tigerweb-node/src/random.ts", @embedFile("packages/ts/src/random.ts") },
     .{ "node_modules/tigerweb-node/src/ambient.ts", @embedFile("packages/ts/src/ambient.ts") },

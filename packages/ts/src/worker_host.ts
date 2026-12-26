@@ -12,7 +12,7 @@
 //
 //   success  [flag 0x00][operation: u16 BE]           operation 0: none
 //            [id: 16 LE][data: JSON]                  when operation != 0
-//   failure  [flag 0x01][text]
+//   failure  [flag 0x01][class: u8][text]             class: failure.ts
 //
 // One run per process is what lets the server stop exactly one run: it
 // kills the process (docs/internal/lifecycles.md). Before it does, it
@@ -27,35 +27,45 @@
 // has broken the rule this rests on; the process ends, and the server
 // ends both runs as it ends any run whose process is gone.
 //
-// A process runs a second run only after a first that ended cleanly:
-// its function resolved, and its RESULT was taken. A run that threw (or
-// was refused) or that the server stopped may leave timers, listeners
-// and rejections behind, and the next run would meet them. So after
-// such a run the host runs nothing more and the process exits once the
-// server has its answer: the slot taken back (`assignment` no longer the
-// run's: the server reclaims a slot when it reads its `done`).
-// The server sees the control connection close, and whoever started the
-// process starts a fresh one (supervisor.zig, under `tiger-web dev` too), as it
-// does for a process the server killed.
+// A run that failed, of any class (it threw, an assertion, a limit the
+// SDK refused at a call, a CALL it could not read: failure.ts), fails
+// that run and costs the process nothing: its RESULT says the class, and
+// the process takes the next run as it does after one that succeeded
+// (the adapters' contract, 2.7). What a failed run leaves behind (a
+// timer, a module's state) a run that succeeds can leave as well: its
+// queries and its action are refused once it has ended (`run.returned`,
+// `RunScope`), and what is left is `replay --all`'s to find.
+//
+// A run the server stopped is another matter: the server ended it on
+// its own word, its function may still be running, and the host cannot
+// vouch for what it does next. After such a run the host runs nothing
+// more and the process exits once the server has its answer: the slot
+// taken back (`assignment` no longer the run's: the server reclaims a
+// slot when it reads its `done`). The server sees the control
+// connection close, and whoever started the process starts a fresh one
+// (supervisor.zig, under `tiger-web dev` too), as it does for a process
+// the server killed.
 
 import {
   ResultFlag, worker_queries_max, worker_result_max, ProcessRole,
 } from "./protocol_generated.js";
 import { readRowSet, writeParams } from "./serde.js";
-import { sqlShown, statementRefusal, thrownAt } from "./answer.js";
+import { sqlShown, statementRefusal, statementRefused } from "./answer.js";
 import { idle_after_ms } from "./shm_client.js";
 import { workerSlotsOpen, type WorkerCall, type WorkerSlots } from "./worker_slot.js";
 import { runWorker, RunScope } from "./action.js";
 import { controlConnect, readyPayload } from "./sidecar.js";
 import type { SidecarRegistry } from "./dispatch.js";
-import { assert } from "./types.js";
-import { assertion_name } from "./assert.js";
+import { invariant as assert } from "./types.js";
+import {
+  failureClassOf, failureDataWrite, limitError, unreadableError, type FailureClassName,
+} from "./failure.js";
 
 /** What a run did, as its RESULT says it. */
 export type WorkerResult =
   | { kind: "none" }
   | { kind: "named"; operation: number; id: Uint8Array; data: Uint8Array }
-  | { kind: "threw"; text: Uint8Array };
+  | { kind: "failed"; failureClass: FailureClassName; text: Uint8Array };
 
 /**
  * Write a worker's RESULT payload, from its flag on, at `start` in
@@ -81,11 +91,11 @@ export function workerResultEncode(buf: Uint8Array, start: number, result: Worke
       buf.set(result.id, pos); pos += 16;
       buf.set(result.data, pos); pos += result.data.length;
       return pos;
-    case "threw":
-      assert(result.text.length <= worker_result_max, "the text is cut to what a RESULT carries");
+    case "failed":
       dv.setUint8(pos, ResultFlag.failure); pos += 1;
-      buf.set(result.text, pos); pos += result.text.length;
-      return pos;
+      // Cut, on a character, to what a RESULT carries: the class byte is
+      // not counted.
+      return failureDataWrite(buf, pos, result.failureClass, result.text, worker_result_max);
   }
 }
 
@@ -144,7 +154,7 @@ export class WorkerHost {
   private readonly queryDv: DataView;
   private readonly resultBuf: Uint8Array;
   private run: Run | null = null;
-  /** Set when a run ends without ending cleanly: no run starts after it. */
+  /** Set when a run the server stopped ends: no run starts after it. */
   private ended: WorkerCall | null = null;
 
   constructor(
@@ -169,15 +179,15 @@ export class WorkerHost {
   }
 
   /**
-   * True once a run that did not end cleanly has ended and the server
-   * has its answer: the process is to exit (the header says why). It
+   * True once a run the server stopped has ended and the server has its
+   * answer: the process is to exit (the header says why). It
    * finished with its slot (`done = g`), and the server has taken the
    * slot back since: the run's assignment no longer stands there.
    */
   get spent(): boolean {
     const ended = this.ended;
     if (ended === null) return false;
-    assert(this.run === null, "no run starts after one that did not end cleanly");
+    assert(this.run === null, "no run starts after one the server stopped");
     return !this.slots.held(ended);
   }
 
@@ -187,7 +197,7 @@ export class WorkerHost {
    * something was there to see.
    */
   poll(): boolean {
-    // A process whose run did not end cleanly runs nothing more; it
+    // A process whose run the server stopped runs nothing more; it
     // waits for the server to take its answer, then exits (`spent`).
     if (this.ended !== null) return false;
     let seen = false;
@@ -245,11 +255,12 @@ export class WorkerHost {
         ? { kind: "none" }
         : { kind: "named", operation: call.operation, id: call.id, data: call.data };
     } catch (e: any) {
-      const text = String(e?.message || e || "the worker threw") + assertionPlace(e);
-      this.report(`[worker] .${run.worker} failed: ${text}`);
-      // For the server's log and the failure record. Cut to what a
-      // RESULT may carry.
-      result = { kind: "threw", text: encoder.encode(text).subarray(0, worker_result_max) };
+      const failureClass = failureClassOf(e);
+      const text = String(e?.message || e || "the worker threw") +
+        (failureClass === "assertion" ? assertionPlace(e) : "");
+      this.report(`[worker] .${run.worker} failed (${failureClass}): ${text}`);
+      // For the server's log and the failure record, with its class.
+      result = { kind: "failed", failureClass, text: encoder.encode(text) };
     }
     // A query the function did not wait for may stand: the slot's answer
     // area is the server's until its reply (or the stop), and the RESULT
@@ -263,12 +274,12 @@ export class WorkerHost {
    *  its RESULT, or with nothing if the server stopped it, and be free. */
   private finish(run: Run, result: WorkerResult): void {
     assert(this.run === run, "a process runs one run at a time");
-    assert(this.ended === null, "no run starts after one that did not end cleanly");
+    assert(this.ended === null, "no run starts after one the server stopped");
     this.run = null;
     if (!this.slots.cancelled(run.call)) {
+      // A failure, of any class, is reported already (`execute`), and
+      // the process takes its next run (the header says why).
       this.slots.finish(run.call, this.resultEncode(run.call.requestId, result));
-      // What it threw is reported already (`execute`).
-      if (result.kind === "threw") this.ended = run.call;
       return;
     }
     this.ended = run.call;
@@ -300,8 +311,7 @@ export class WorkerHost {
   ): Promise<any> {
     const text = String(sql);
     const refusal = statementRefusal(text, params);
-    const refused = refusal === null ? null
-      : thrownAt(new Error(`db.${mode}: ${refusal}`), call);
+    const refused = refusal === null ? null : statementRefused(`db.${mode}`, refusal, call);
     const answer = run.queue.then(() => this.queryNow(run, text, params, mode, refused));
     run.queue = answer.then(() => {}, () => {});
     return answer;
@@ -326,8 +336,9 @@ export class WorkerHost {
     // The server ends a run that asks for one more; refuse it here
     // first, as an error the worker can read.
     if (run.queries >= worker_queries_max) {
-      return Promise.reject(new Error(
-        `db.${mode}: a worker may make ${worker_queries_max} queries, and this one has`));
+      return Promise.reject(limitError(new Error(
+        `db.${mode}: a worker may make ${worker_queries_max} queries (worker_queries_max), ` +
+        "and this one has")));
     }
     if (refused !== null) return Promise.reject(refused);
     try {
@@ -367,7 +378,8 @@ export class WorkerHost {
       pos = buf.length + 1;
     }
     if (pos > buf.length) {
-      throw new Error(`db.${mode}: the query is more than ${buf.length} bytes`);
+      throw limitError(new Error(`db.${mode}: the query is more than ${buf.length} bytes ` +
+        "(frame_max)"));
     }
     return pos;
   }
@@ -454,18 +466,19 @@ export class WorkerHost {
       const dv = new DataView(rowSet.buffer, rowSet.byteOffset, rowSet.byteLength);
       rows = readRowSet(dv, 0, `a row of \`${sqlShown(sql)}\``).result?.rows || [];
     } catch (e: any) {
-      throw new Error(`db.${mode}: the server's answer could not be read: ${e?.message}`);
+      // The server's own answer: not read, as a CALL not read is.
+      throw unreadableError(
+        new Error(`db.${mode}: the server's answer could not be read: ${e?.message}`));
     }
     return mode === "queryAll" ? rows : (rows.length > 0 ? rows[0] : null);
   }
 }
 
-/** Where a failed assertion was made, " (at charge (/app/src/x.ts:9:3))",
- *  or "" for anything else thrown: an assertion has no message, so its
+/** Where a failed assertion (class `assertion`) was made,
+ *  " (at charge (/app/src/x.ts:9:3))": an assertion has no message, so its
  *  line is what the log and the failure record say of it. As a request's
  *  failure says it (dispatch.ts, `answerCall`). */
 function assertionPlace(thrown: any): string {
-  if (thrown?.name !== assertion_name) return "";
   const at = /^\s+(at .+)$/m.exec(String(thrown.stack ?? ""));
   return at === null ? "" : ` (${at[1]})`;
 }
@@ -476,15 +489,22 @@ function workerContext(
   worker: string, args: Uint8Array, signal: AbortSignal,
 ): { id: string; data: Record<string, unknown>; signal: AbortSignal } {
   if (args.length < id_size) {
-    throw new Error(`the CALL of .${worker} has args of ${args.length} bytes: no id`);
+    throw unreadableError(
+      new Error(`the CALL of .${worker} has args of ${args.length} bytes: no id`));
   }
   let id = "";
   for (let b = id_size - 1; b >= 0; b--) id += hexTable[args[b]];
-  const data = args.length > id_size ? JSON.parse(decoder.decode(args.subarray(id_size))) : {};
-  if (data === null || typeof data !== "object" || Array.isArray(data)) {
-    throw new Error(`the CALL of .${worker} has data that is not an object`);
+  let data: unknown = {};
+  try {
+    if (args.length > id_size) data = JSON.parse(decoder.decode(args.subarray(id_size)));
+  } catch (e: any) {
+    throw unreadableError(
+      new Error(`the CALL of .${worker} has data that is not JSON: ${e?.message}`));
   }
-  return { id, data, signal };
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    throw unreadableError(new Error(`the CALL of .${worker} has data that is not an object`));
+  }
+  return { id, data: data as Record<string, unknown>, signal };
 }
 
 /** Start a worker process: open the worker region, send READY with the
@@ -511,7 +531,7 @@ export function createWorkerHost(
   const loop = () => {
     if (host.spent) {
       // The exit the header describes: not a failure of the process.
-      console.error("[worker] exiting after a run that did not end cleanly");
+      console.error("[worker] exiting after a run the server stopped");
       process.exit(0);
     }
     if (host.poll() || host.running) lastWork = performance.now();

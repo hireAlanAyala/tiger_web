@@ -21,6 +21,7 @@
 // `createHmac` and its digest do, and for `bytes` the array it returns;
 // nothing else.
 
+import { limitError } from "./failure.js";
 import { createHmac } from "node:crypto";
 import type { Random } from "./types.js";
 
@@ -78,9 +79,9 @@ export class HandlerRandom implements Random {
   int(name: string, n: number): number {
     const length = nameCheck("int", name);
     if (!Number.isInteger(n) || n < 1 || n > random_int_bound_max) {
-      throw new Error(
+      throw limitError(new Error(
         `ctx.random.int("${name}", ${n}): n is a whole number from 1 to 2^32 ` +
-        `(${random_int_bound_max})`);
+        `(${random_int_bound_max}, random_int_bound_max)`));
     }
     const block = this.block(kindInt, name, length, 0);
     // 64 bits mod n: the bias is below 2^-32 (handler_random.zig, `int`).
@@ -90,8 +91,9 @@ export class HandlerRandom implements Random {
   bytes(name: string, n: number): Uint8Array {
     const length = nameCheck("bytes", name);
     if (!Number.isInteger(n) || n < 1 || n > random_bytes_max) {
-      throw new Error(
-        `ctx.random.bytes("${name}", ${n}): n is a whole number from 1 to ${random_bytes_max}`);
+      throw limitError(new Error(
+        `ctx.random.bytes("${name}", ${n}): n is a whole number from 1 to ${random_bytes_max} ` +
+        "(random_bytes_max)"));
     }
     const out = new Uint8Array(n);
     for (let counter = 0, filled = 0; filled < n; counter++) {
@@ -125,9 +127,9 @@ function nameCheck(what: string, name: unknown): number {
   }
   const length = Buffer.byteLength(name, "utf8");
   if (length < 1 || length > random_name_max) {
-    throw new Error(
-      `ctx.random.${what}("${name}"): a name is 1 to ${random_name_max} bytes of UTF-8, ` +
-      `not ${length}`);
+    throw limitError(new Error(
+      `ctx.random.${what}("${name}"): a name is 1 to ${random_name_max} bytes of UTF-8 ` +
+      `(random_name_max), not ${length}`));
   }
   return length;
 }

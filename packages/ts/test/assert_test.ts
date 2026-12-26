@@ -13,6 +13,7 @@ import * as sdk from "../src/index.ts";
 import { ambientInstall, phaseRun, type Phase } from "../src/ambient.ts";
 import { RunScope, runWorker } from "../src/action.ts";
 import { capturePrefetch } from "../src/prefetch_capture.ts";
+import { failureClassOf } from "../src/failure.ts";
 
 const assert: typeof sdk.assert = sdk.assert;
 
@@ -191,6 +192,20 @@ async function runThrew(scope: RunScope, fn: () => unknown): Promise<any> {
   const next = await runThrew(scopeOf(), async () => { late(); });
   check("one from a callback that outlived its run does not fail the next",
     clean === null && next === null, String(clean ?? next));
+}
+
+// --- Its class on the wire: `assertion` (protocol 26, failure.ts) ----------
+{
+  check("a failed assertion is of class assertion",
+    failureClassOf(thrown(() => assert(false))) === "assertion");
+  const caught = thrown(() => phaseRun("handle", () => {
+    try { assert(false); } catch { throw new Error("the handler's own"); }
+  }));
+  check("caught and replaced in a phase, what the phase throws is of class assertion",
+    failureClassOf(caught) === "assertion");
+  const named = new Error("assertion failed");
+  named.name = "AssertionError";
+  check("an error a handler names so is of class threw", failureClassOf(named) === "threw");
 }
 
 // --- UTC, whatever the environment says -------------------------------------

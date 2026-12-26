@@ -30,6 +30,13 @@ export const ResultFlag = {
   rerouted: 3,
 } as const;
 
+export const FailureClass = {
+  threw: 1,
+  assertion: 2,
+  limit: 3,
+  call_unreadable: 4,
+} as const;
+
 export const QueryMode = {
   query: 0,
   query_all: 1,
@@ -64,7 +71,7 @@ export const column_name_max = 128;
 export const cell_value_max = 65535;
 export const sql_max = 4096;
 export const writes_max = 21;
-export const protocol_version = 25;
+export const protocol_version = 26;
 export const ready_frame_size = 48;
 export const dispatches_per_handle_max = 4;
 export const submitted_dispatches_max = 1;

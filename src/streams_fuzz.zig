@@ -2500,7 +2500,7 @@ fn transfer_answer(env: *Env, call: Call, seen: HandleRender) void {
     }
     if (env.prng.chance(env.swarm.handle_fails)) {
         env.stats.handle_failures += 1;
-        return result_write(env, call, .failure, "the handler threw");
+        return result_write(env, call, .failure, "\x01the handler threw");
     }
     request.session = if (!env.prng.chance(env.swarm.session)) .none else session_choose(env);
     var encoder: Encoder = .{ .buffer = env.answer };
@@ -2546,7 +2546,7 @@ fn stream_answer(env: *Env, call: Call, seen: HandleRender) void {
     if (env.prng.chance(env.swarm.stream_fails)) {
         env.stats.stream_failures += 1;
         if (ask.nonce == watcher.nonce) watcher.failure_answered = true;
-        return result_write(env, call, .failure, "the handler threw");
+        return result_write(env, call, .failure, "\x01the handler threw");
     }
     assert(seen.row_set_count == 1);
     const version = row_version(seen.rows);

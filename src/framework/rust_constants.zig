@@ -185,6 +185,11 @@ const enums = [_]Enum{
     .{ .type = protocol.TypeTag, .rust_name = "TypeTag", .doc = "A value's type tag." },
     .{ .type = protocol.CallTag, .rust_name = "CallTag", .doc = "A frame's tag, its first byte." },
     .{ .type = protocol.ResultFlag, .rust_name = "ResultFlag", .doc = "A RESULT's flag." },
+    .{
+        .type = protocol.FailureClass,
+        .rust_name = "FailureClass",
+        .doc = "A failure's class, the first byte of its data (protocol 26).",
+    },
     .{ .type = protocol.QueryMode, .rust_name = "QueryMode", .doc = "A query's mode." },
     .{
         .type = protocol.WorkerEnded,

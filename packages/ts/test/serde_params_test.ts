@@ -172,15 +172,19 @@ check("parameters follow one another",
   const most = "a".repeat(cell_value_max);
   check("a text parameter of 65535 bytes is taken",
     statementRefusal("SELECT ?1", [most]) === null);
+  // Each a limit (class `limit`, failure.ts), named.
   const text = statementRefusal("UPDATE t SET a = ?1 WHERE id = ?2", [1, most + "a"]);
-  check("a text parameter of 65536 bytes is refused at the call",
-    text === "parameter 2 is text of 65536 bytes; the most is 65535", String(text));
+  check("a text parameter of 65536 bytes is refused at the call, a limit",
+    text?.text === "parameter 2 is text of 65536 bytes; the most is 65535 (cell_value_max)" &&
+      text.limit, JSON.stringify(text));
   const blob = statementRefusal("SELECT ?1", [new Uint8Array(cell_value_max + 1)]);
-  check("a blob parameter of 65536 bytes is refused at the call",
-    blob === "parameter 1 is a blob of 65536 bytes; the most is 65535", String(blob));
+  check("a blob parameter of 65536 bytes is refused at the call, a limit",
+    blob?.text === "parameter 1 is a blob of 65536 bytes; the most is 65535 (cell_value_max)" &&
+      blob.limit, JSON.stringify(blob));
   const wide = statementRefusal("SELECT ?1", ["€".repeat(21846)]);
   check("text is counted in bytes at the call too",
-    wide === "parameter 1 is text of 65538 bytes; the most is 65535", String(wide));
+    wide?.text === "parameter 1 is text of 65538 bytes; the most is 65535 (cell_value_max)",
+    JSON.stringify(wide));
 
   // A value SQL cannot be given: its place, what it is, what to write,
   // and the statement, on one line and cut.
@@ -198,11 +202,13 @@ check("parameters follow one another",
     ["a symbol", Symbol("s"), "?2 is a symbol, and SQL takes "],
   ];
   for (const [what, value, said] of refusals) {
-    const refusal = String(statementRefusal(sql, ["a", value]));
+    const refused = statementRefusal(sql, ["a", value]);
+    const refusal = String(refused?.text);
+    // Not a limit: a throw (class `threw`).
     check(`${what} is refused at the call, with its place and the SQL`,
-      refusal.startsWith(said) && refusal.endsWith(shown), refusal);
+      refusal.startsWith(said) && refusal.endsWith(shown) && refused?.limit === false, refusal);
   }
-  const long = String(statementRefusal("SELECT " + "x".repeat(4000), [undefined]));
+  const long = String(statementRefusal("SELECT " + "x".repeat(4000), [undefined])?.text);
   check("a long statement is cut in the error", long.length < 320 && long.endsWith("x..."), long);
   for (const value of [null, 0, -0, 1.5, "", false, 1n, Infinity, new Uint8Array(0)]) {
     check(`${typeof value} ${String(value)} is taken`, statementRefusal(sql, ["a", value]) === null);
