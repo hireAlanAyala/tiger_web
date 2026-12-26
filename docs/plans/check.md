@@ -136,6 +136,7 @@ run; and whether the name misleads people who know `Maybe` as a type.
       dispatches, the final database.
 - [ ] A harness that knows no project (`sim_sidecar_harness.zig` knows
       the shop), carried by the CLI.
+- [ ] Written tests (`action-tests.md`).
 - [ ] The first version: the driver, the framework's own findings, the
       report of what was reached, shortening, kept runs.
 - [ ] `maybe`.
@@ -185,13 +186,17 @@ What it does not show:
 - One small shop, whose fields are named as its columns are.
 - No bug that needs a worker to fail, a crash, or two requests at once.
 
-## Owed beside it, to be designed
+## Beside it
 
-Both ruled in by the owner, 2026-12-26; the syntax is not decided.
-
-- **Ordinary tests**: a developer writes the steps and the answers they
-  expect ("cancel the order: the stock is back"). `check` does not
-  replace them.
-- **A refusal that says why.** A route that returns null is answered with
-  "invalid request" and nothing more, so a name that is too long cannot
-  be told so. Found while fixing the example shop.
+- **Written tests** come first, on the same simulated server and with the
+  same steps: `action-tests.md` (the owner, 2026-12-26).
+- **A refusal that says why** needs nothing new (the owner, 2026-12-26).
+  A route returns null only for a request no page of the project sends.
+  What a person typed is judged in the handle, by a function of the
+  application's that returns a message for each field; the handle answers
+  a status, and the render calls the function again and shows the
+  messages. The example shop checked in the route, and is to be changed.
+  In development, the answer to a request that every route turned away
+  names the action and says so.
+- **Forms that work without JavaScript** are not in MVP 2.0 (the owner,
+  2026-12-26).
