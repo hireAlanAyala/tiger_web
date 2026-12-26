@@ -93,7 +93,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
 fn context_make(prng: *PRNG) protocol.OperationContext {
     return .{
-        .now_ms = @intCast(prng.range_inclusive(u64, 1, std.math.maxInt(i64))),
+        .now_us = @intCast(prng.range_inclusive(u64, 1, std.math.maxInt(i64))),
         .visitor = prng.int(u128) | 1,
         .user = if (prng.boolean()) 0 else prng.int(u128) | 1,
         .seed = @splat(0x5e),

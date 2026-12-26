@@ -34,6 +34,7 @@ export type RouteFunction = (request: {
   body: string;
   params: Record<string, string>;
   now: number;
+  now_us: number;
   visitor: string | null;
   user: string | null;
   random: Random;
@@ -45,6 +46,7 @@ export type RouteFunction = (request: {
  *  bound to the CALL's seed (random.ts). */
 export interface RequestContext {
   now: number;
+  now_us: number;
   visitor: string | null;
   user: string | null;
   random: Random;
@@ -84,7 +86,7 @@ export function queryValues(path: string, names: readonly string[]): Record<stri
  * `path` is the request target, query string included. `context` is
  * the operation's (answer.ts, operationContextRead): its time, who is
  * asking and its randomness, given to `route` as `req.now`,
- * `req.visitor`, `req.user` and `req.random`.
+ * `req.now_us`, `req.visitor`, `req.user` and `req.random`.
  */
 export function runRoute(
   entry: RouteEntry,
@@ -106,7 +108,8 @@ export function runRoute(
   let outcome: RouteOutcome | null | undefined;
   try {
     outcome = phaseRun("route", routeFn, {
-      method, path, body, params, now: context.now, visitor: context.visitor, user: context.user,
+      method, path, body, params, now: context.now, now_us: context.now_us,
+      visitor: context.visitor, user: context.user,
       random: context.random, dispatch: context.dispatch,
     });
   } catch (e: any) {

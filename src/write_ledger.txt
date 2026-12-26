@@ -24,15 +24,16 @@
 262144 memset x1 replay_command.HandlersProcess.start  # command: `replay`, the frame the handlers answer into
 244170 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
 244170 memset x1 framework.server.ServerType.init  # startup: the rows of the CALL being built, allocated once
-82784 memset x8 framework.server.ServerType.init  # startup: a connection, for each
-81921 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
+82784 memset x4 framework.server.ServerType.init  # startup: a connection, for each
 76304 memcpy x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
 67248 memcpy x1 framework.server.ServerType.init  # startup: the crons' schedule
 65552 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
+65537 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
 44622 memset x1 framework.failure_page.engine_event_write  # failure: the engine's notice, for a call refused, failed or of an old page
 44183 memset x1 framework.server.ServerType.failure_respond  # failure: the record on a failure page, with --failures-on-page only
 16512 memset x1 replay_command.run_all  # command: `replay --all`, its processes
 16481 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
+16384 memset x1 framework.server.ServerType.wire_connections  # startup: a connection's buffers, for each
 13699 memset x1 framework.server.ServerType.init  # startup: the live streams' places, all free
 10720 memset x1 debug.Dwarf.ElfModule.load  # crash: the server's debug information, read for a stack trace
 8728 memset x1 call_text.CallTextType.call_encode  # command: `failures --export` and `replay` of a CALL as text
@@ -43,8 +44,8 @@
 8416 memcpy x1 framework.server.ServerType.commit_dispatch  # request: once for each worker its handle dispatches, into the index
 8416 memcpy x1 framework.wal.WalType.recover_entry_dispatches  # startup: a dispatch read from the log, into the index
 8416 memcpy x1 framework.wal.WalType.recover_resolve  # startup: a dispatch the log says is over, out of the index
+8320 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
 8296 memcpy x1 main.server_run  # startup: the storage, returned by `open`
-8288 memcpy x1 main.server_run  # startup: the state machine, returned by `init`
 8272 memset x1 main.server_run  # startup: the storage, before it is opened
 8224 memcpy x2 state_machine.StateMachineType.init  # startup: the revoked sessions the server keeps
 8192 memset x1 framework.supervisor.SupervisorType.exit_log  # failure: why a sidecar process did not start, read from the file it left; for each that ended before it paired
@@ -52,9 +53,9 @@
 8192 memset x2 state_machine.StateMachineType.init  # startup: the revoked sessions, read from the database and kept
 7480 memcpy x1 main.server_run  # startup: the storage, returned by `open`
 7456 memset x1 main.server_run  # startup: the storage, before it is opened
-5568 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
+5616 memcpy x1 main.server_run  # startup: the tracer, returned by `init`
 5396 memset x1 framework.server.ServerType.request_take  # failure: a cross-site write refused, with --failures-on-page only
-4320 memset x1 trace.init  # startup: the tracer
+4368 memset x1 trace.init  # startup: the tracer
 4192 memset x1 framework.server.ServerType.poll_shm  # worker: its place let go, once for a run that ended
 4192 memset x1 framework.worker_dispatch.WorkerDispatchType.free  # worker: its place let go, once for a run that ended
 4134 memset x1 framework.server_workers.ServerWorkersType.run_ended_append  # worker: how it ended, for the log, once for a run that ended

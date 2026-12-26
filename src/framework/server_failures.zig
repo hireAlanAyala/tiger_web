@@ -120,7 +120,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         pub fn slot_reference_take(server: *Server, slot: *PipelineSlot) void {
             assert(slot.kind != .none);
             assert(slot.reference == 0);
-            assert(slot.now_ms > 0);
+            assert(slot.now_us > 0);
             slot.reference = reference_take(server);
             slot.random = .{ .seed = handler_random.seed_derive(
                 server.state_machine.secret_key,
@@ -464,7 +464,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         }
 
         fn call_record(server: *const Server, slot: *const PipelineSlot) failure_record.Record {
-            assert(slot.now_ms > 0);
+            assert(slot.now_us > 0);
             assert(server.sidecar_bus_wired);
             // Pair: the answer taken named the operation.
             assert(slot.sidecar.operation != .root);
@@ -473,7 +473,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             @import("stdx").maybe(frames.call.len == 0);
             var record = failure_record.Record{
                 .reference = slot.reference,
-                .time_ms = slot.now_ms,
+                .time_ms = @divFloor(slot.now_us, std.time.us_per_ms),
                 .slot_kind = slot_kind_of(slot),
                 .operation = @intFromEnum(slot.sidecar.operation),
                 .stage = stage_of(slot.call_stage),
@@ -555,7 +555,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             });
             _ = record_write(server, &.{
                 .reference = slot.reference,
-                .time_ms = slot.now_ms,
+                .time_ms = @divFloor(slot.now_us, std.time.us_per_ms),
                 .slot_kind = .cron,
                 .operation = @intFromEnum(operation),
                 .stage = .prefetch,
@@ -630,10 +630,10 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             outcome: CancelOutcome,
             failure: Failure,
         ) failure_record.Record {
-            assert(slot.now_ms > 0);
+            assert(slot.now_us > 0);
             var record = failure_record.Record{
                 .reference = slot.reference,
-                .time_ms = slot.now_ms,
+                .time_ms = @divFloor(slot.now_us, std.time.us_per_ms),
                 .slot_kind = slot_kind_of(slot),
                 .operation = @intFromEnum(operation),
                 .stage = stage_of(slot.stage),

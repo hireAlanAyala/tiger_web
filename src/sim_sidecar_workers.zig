@@ -2435,7 +2435,7 @@ test "operation time: an operation a run submitted has its own time, later than 
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.call_times_count);
     const dispatch = h.sidecar.call_times[0];
     try std.testing.expectEqual(.handle_render, dispatch.function);
-    const dispatch_s = @divFloor(dispatch.now_ms, std.time.ms_per_s);
+    const dispatch_s = @divFloor(dispatch.now_us, std.time.us_per_s);
     try std.testing.expectEqual(dispatch_s, h.server.pending_index.entries[0].dispatched_at);
     try std.testing.expectEqual(dispatch_s, (try h.wal_entry_last()).timestamp);
 
@@ -2447,12 +2447,12 @@ test "operation time: an operation a run submitted has its own time, later than 
     const handle = h.sidecar.call_times[2];
     try std.testing.expectEqual(.submitted_prefetch, prefetch.function);
     try std.testing.expectEqual(.handle_render, handle.function);
-    try std.testing.expectEqual(prefetch.now_ms, handle.now_ms);
+    try std.testing.expectEqual(prefetch.now_us, handle.now_us);
     try std.testing.expectEqual(@as(u128, 0), handle.visitor);
-    try std.testing.expect(prefetch.now_ms >= dispatch.now_ms + 1_500);
+    try std.testing.expect(prefetch.now_us - dispatch.now_us >= 1_500 * std.time.us_per_ms);
     const entry = try h.wal_entry_last();
     try std.testing.expect(entry.completes_op != 0);
-    try std.testing.expectEqual(@divFloor(prefetch.now_ms, std.time.ms_per_s), entry.timestamp);
+    try std.testing.expectEqual(@divFloor(prefetch.now_us, std.time.us_per_s), entry.timestamp);
 }
 
 // =====================================================================

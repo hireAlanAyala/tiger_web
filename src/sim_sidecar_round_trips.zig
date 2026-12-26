@@ -983,14 +983,14 @@ test "operation time: both round trips carry one time, and the log entry is stam
     const op_entry = h.wal.?.op;
     h.io.inject_post(TestHarness.http_slot, two_trips_path, "{}");
     h.run_server_until(one_slot_route_prefetch_pending);
-    var now_ms: i64 = 0;
+    var now_us: i64 = 0;
     for (h.server.pipeline_slots) |*slot| {
-        if (slot.stage == .route_prefetch_pending) now_ms = slot.now_ms;
+        if (slot.stage == .route_prefetch_pending) now_us = slot.now_us;
     }
-    try std.testing.expect(now_ms > 0);
+    try std.testing.expect(now_us > 0);
 
     sidecar_harness.run_server_ticks(&h, 150);
-    try std.testing.expect(h.sm.now_ms >= now_ms + 1_500);
+    try std.testing.expect(h.sm.now_us >= now_us + 1_500 * std.time.us_per_ms);
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
     try resp.expect_ok();
@@ -998,14 +998,14 @@ test "operation time: both round trips carry one time, and the log entry is stam
     const calls = h.sidecar.call_times[0..2];
     try std.testing.expectEqual(.route_prefetch, calls[0].function);
     try std.testing.expectEqual(.handle_render, calls[1].function);
-    try std.testing.expectEqual(now_ms, calls[0].now_ms);
-    try std.testing.expectEqual(now_ms, calls[1].now_ms);
+    try std.testing.expectEqual(now_us, calls[0].now_us);
+    try std.testing.expectEqual(now_us, calls[1].now_us);
 
     // The log's unit is the second: the operation's, not the clock's
     // when the entry was written.
     const entry = try h.wal_entry_last();
     try std.testing.expectEqual(op_entry, entry.op);
-    try std.testing.expectEqual(@divFloor(now_ms, std.time.ms_per_s), entry.timestamp);
+    try std.testing.expectEqual(@divFloor(now_us, std.time.us_per_s), entry.timestamp);
     try std.testing.expect(@divFloor(h.sm.now_ms, std.time.ms_per_s) > entry.timestamp);
 }
 

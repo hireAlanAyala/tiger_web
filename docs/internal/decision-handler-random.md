@@ -60,12 +60,12 @@ failure page compute every value the operation's handlers drew (a login
 code, a token). Keyed by the server's secret key (the one cookies are
 signed with, `SECRET_KEY`), the seed does not follow from the reference.
 
-**The mutation turn.** A request that finds the turn taken before it
-holds a slot (`mutation_wait`) has run no phase and sent no CALL. Its
+**The mutation turn.** A request that has to wait on its connection
+(`Mutations.wait`) has run no phase and sent no CALL. Its
 slot, reference and seed are given back, and it takes new ones when it
 is dispatched again: its seed changes with its reference, and no handler
-saw the first. A two-trip mutation that waits in its slot
-(`execute_route_prefetch`) keeps its slot, reference and seed: its
+saw the first. A two-trip mutation that waits for the turn in its slot
+(`.execute_route_prefetch`) keeps its slot, reference and seed: its
 second CALL carries the seed its first did. `sim_sidecar_random.zig`
 states both.
 

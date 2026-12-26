@@ -1217,7 +1217,10 @@ db.queryAll("... WHERE expires_at <= ?1 LIMIT 100", msg.now)   // one round trip
 `now` is the wall clock in milliseconds, read by the server every tick
 (10 ms) and taken by an operation when it takes its slot: every phase
 of the operation gets the same value (`req.now`, `msg.now`, `ctx.now`).
-It is not clamped and not an ordering: two operations may share one,
+It is not clamped and not an ordering (until ruling 2 below was built,
+2026-12-25: a mutation's never goes back, and `now_us` beside it is the
+order): two operations may
+share one,
 and a clock set back gives a later operation an earlier time
 (`decision-operation-time.md`, decision 4). The log entry is stamped
 with it in seconds. A native Zig handler has `ctx.fw.now` in seconds.
@@ -1280,6 +1283,26 @@ Recorded as the verdict:
    replay stays exact. A read keeps the wall clock as it is. This
    overrules decision 4 of `decision-operation-time.md` ("Not
    clamped") for mutations.
+
+   **Changed by the owner on 2026-12-25**, on the review of a
+   TigerBeetle adviser ("Do what tiger beetle would recommend"), before
+   it was released. The ruling now reads: "Every action has one time,
+   fixed before any of its code runs. Writes commit in the order of
+   their times, which are strictly increasing in microseconds. `now` in
+   milliseconds never goes back from one write to the next, and may
+   repeat." What changed, and why:
+
+   - **A microsecond, not a millisecond, after the last.** A
+     millisecond made `now` outrun the clock above 1,000 mutations a
+     second, and a refused `create_order` counts as one: at 38,000 a
+     second it gained 37 seconds on the clock every second.
+   - **After the last time given, not the last committed.** The time is
+     fixed before the first CALL and the order it gives is kept to the
+     commit, so writes of two trips overlap on their first trips again.
+     Taking the time with the mutation turn had held the turn over
+     both trips: 60,000 a second became 38,000.
+   - **`ctx.now_us` is new**: the exact value, for "newest" and "changed
+     since", since `now` may repeat.
 3. **The same name drawn in two phases stays the same value; the same
    name drawn twice within one phase is an error.** A second draw is a
    copy-paste that silently gives two things one value. A loop builds
@@ -1290,7 +1313,8 @@ Recorded as the verdict:
 5. **Secrets drawn from `ctx.random` stay.** The guide says that the
    record file is as sensitive as the database (a recorded CALL holds
    the seed). Production refuses to start with the development key.
-6. **Left as they are:** `now` in milliseconds as a plain number, the
+6. **Left as they are:** `now` in milliseconds as a plain number (with
+   `now_us` beside it since 2026-12-25, ruling 2), the
    three draws (`id`, `int`, `bytes`), and workers given neither.
 
 ### The chat's view
@@ -1316,10 +1340,9 @@ goes forward, nor the development key.
   application-defined function of the same name takes the built-in's
   place) and fail on `'now'`, `'subsec'` and no argument. Not decided
   here.
-- **The last mutation's `now` after a restart.** The log stamps
-  seconds, and ruling 2 needs the last mutation's time in
-  milliseconds. Either the log keeps milliseconds or the server
-  starts from the last second it logged plus one. Not decided here.
+- **The last mutation's `now` after a restart.** Settled when ruling 2
+  was built (2026-12-25): the server starts from the end of the last
+  second it logged. The log is unchanged.
 - **Ruling 3 needs state in a phase.** Today `random` keeps none. An
   error on a second draw needs the names drawn so far in the phase,
   and a stated limit on how many (with its reason and what an excess
@@ -1327,15 +1350,17 @@ goes forward, nor the development key.
 
 ### Owed
 
-- Rulings 1, 2, 3 and 5; and of ruling 4 the locale, which is not
-  decided. **UTC built 2026-12-25** (`ambientInstall`, `ambient.ts`):
-  the sidecar, the worker processes and replay.
+- Rulings 1, 3 and 5; and of ruling 4 the locale, which is not
+  decided. **Ruling 2 built 2026-12-25** (`decision-operation-time.md`,
+  "How a mutation's time is taken"). **UTC built 2026-12-25**
+  (`ambientInstall`, `ambient.ts`): the sidecar, the worker processes
+  and replay.
 - No production mode exists for the development key's refusal to hang
   on: `start` serves both. What marks production (a flag, the release
   build, the absence of `--failures-on-page`) is to be named when it is
   built.
-- `decision-operation-time.md` and `decision-handler-random.md` say
-  what ruling 2 and ruling 3 change; they are not yet rewritten.
+- `decision-handler-random.md` says what ruling 3 changes; it is not yet
+  rewritten.
 - The guide does not say that a recorded CALL is as sensitive as the
   database.
 

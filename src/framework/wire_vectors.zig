@@ -318,7 +318,7 @@ fn walk_context(walk: *Walk) !void {
     walk.enter("context", null);
     defer walk.leave();
 
-    _ = try walk.int(.u64_be, "now_ms");
+    _ = try walk.int(.u64_be, "now_us");
     _ = try walk.int(.u128_le, "visitor");
     _ = try walk.int(.u128_le, "user");
     _ = try walk.bytes_field("seed", 32);
@@ -623,7 +623,7 @@ fn seed_counting(first: u8) [32]u8 {
     return seed;
 }
 
-const now_ms: i64 = 1_765_000_000_123;
+const now_us: i64 = 1_765_000_000_123_456;
 const order_id = id_counting(0x01);
 const visitor = id_counting(0x21);
 const user = id_counting(0x31);
@@ -631,7 +631,7 @@ const page = id_counting(0x61);
 const product_hex = "8f2c1b0a99e14d3f8a7b6c5d4e3f2a1b";
 
 const context_request: protocol.OperationContext = .{
-    .now_ms = now_ms,
+    .now_us = now_us,
     .visitor = visitor,
     .user = user,
     .seed = seed_counting(0x41),
@@ -639,7 +639,7 @@ const context_request: protocol.OperationContext = .{
 };
 /// A cron's run, or an operation a worker submitted: no browser.
 const context_none: protocol.OperationContext = .{
-    .now_ms = now_ms,
+    .now_us = now_us,
     .visitor = 0,
     .user = 0,
     .seed = seed_counting(0x81),
@@ -701,7 +701,7 @@ fn frames_build(arena: std.mem.Allocator) ![]const Frame {
         params.byte(1);
         params.value(.{ .text = product_hex });
         params.byte(3);
-        params.value(.{ .integer = now_ms });
+        params.value(.{ .integer = @divFloor(now_us, std.time.us_per_ms) });
         params.value(.{ .null = {} });
         params.value(.{ .text = "0" ** 32 });
         var rows_buf: [1024]u8 = undefined;

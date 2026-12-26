@@ -346,6 +346,107 @@ test "marker: a plain mutation's entry past the marker is kept" {
     try testing.expectEqual(size_before, try f.size());
 }
 
+/// A mutation that touches no worker, of the time `timestamp_s`.
+fn plain_at(f: *Fixture, wal: *Wal, timestamp_s: i64) void {
+    wt.append_writes(wal, &f.marker, .create_order, timestamp_s, "", 0, "", 0, &f.scratch);
+}
+
+test "mutation time: the latest of the mutations' entries the log holds, no other entry's" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    // A new log says nothing of the time.
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(i64, 0), wal.mutation_timestamp_s);
+        const op = f.dispatch(&wal);
+        plain_at(&f, &wal, 50);
+        try testing.expectEqual(@as(i64, 50), wal.mutation_timestamp_s);
+        // The run named none, says the server at its clock's 90.
+        wal.append_dispatch_end(
+            .charge_payment,
+            90,
+            .{ .op = op, .index = 0 },
+            .run_named_none,
+            &f.scratch,
+        );
+        try testing.expectEqual(@as(i64, 50), wal.mutation_timestamp_s);
+    }
+    const size_kept = try f.size();
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(i64, 50), wal.mutation_timestamp_s);
+        plain_at(&f, &wal, 70);
+    }
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        try testing.expectEqual(@as(i64, 70), wal.mutation_timestamp_s);
+    }
+    // The machine fails and the log keeps less: what is left is what is
+    // known.
+    {
+        const file = try std.fs.cwd().openFile(f.path, .{ .mode = .read_write });
+        defer file.close();
+
+        try file.setEndPos(size_kept);
+    }
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(i64, 50), wal.mutation_timestamp_s);
+}
+
+test "mutation time: an entry set aside does not count: nothing recorded its time" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    {
+        var wal = try f.start();
+        _ = f.dispatch(&wal);
+        plain_at(&f, &wal, 50);
+        // Its entry is in the log and its transaction did not commit.
+        const d = sample_dispatch();
+        wal.prepare_writes(.create_order, 80, "", 0, d.data[0..d.len], 1, null, &f.scratch);
+        var lost = f.marker;
+        assert(wal.commit_prepared(&lost, &f.scratch) == .written);
+        wal.deinit();
+    }
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(u64, 3), wal.recovery.aside_op);
+    try testing.expectEqual(@as(i64, 50), wal.mutation_timestamp_s);
+    plain_at(&f, &wal, 60);
+}
+
+test "mutation time: a log whose times went back, as one could before, gives the latest" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    {
+        var wal = try f.start();
+        defer wal.deinit();
+
+        plain_at(&f, &wal, 80);
+        // As a server that did not hold it wrote.
+        wal.mutation_timestamp_s = 0;
+        plain_at(&f, &wal, 50);
+    }
+    var wal = try f.start();
+    defer wal.deinit();
+
+    try testing.expectEqual(@as(i64, 80), wal.mutation_timestamp_s);
+}
+
 test "marker: a dead-dispatch entry past the marker is kept, and its worker stays ended" {
     // A dispatch is given up outside any transaction: the database
     // never hears of it and the marker does not move.

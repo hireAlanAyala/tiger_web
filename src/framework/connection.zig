@@ -118,11 +118,14 @@ pub fn ConnectionType(
         /// What the connection's request, admitted, waits for before it
         /// is dispatched: nothing, a pipeline slot (or a sidecar's
         /// handshake), or the mutation turn. The server's
-        /// (`Server.suspend_connection`, `mutation_wait`): a connection
+        /// (`Server.suspend_connection`, `Mutations.wait`): a connection
         /// is in the queue of what it waits for exactly while this says
         /// so, in `.ready`, and nothing closes it meanwhile (it has no
         /// receive and no send in flight).
         waiting: Waiting = .none,
+        /// Of one that waits for the mutation turn: it needs every
+        /// mutation in flight to have ended (`Mutations.Kind.barrier`).
+        waiting_barrier: bool = false,
         /// The next in the queue `waiting` names; null at its end, and
         /// when it waits for nothing.
         active_next: ?*Connection = null,

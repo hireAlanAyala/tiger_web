@@ -20,7 +20,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { submittedOf } from "../src/dispatch.ts";
-import { status_unknown_max } from "../src/answer.ts";
+import { operationContextRead, status_unknown_max } from "../src/answer.ts";
 import { createSidecar, type SidecarRegistry } from "../src/sidecar.ts";
 import { crcFrame, REGION_OFFSETS } from "../src/shm_layout.ts";
 import {
@@ -272,24 +272,28 @@ const handlers: Record<string, any> = {
   time_phases: {
     route: (req: any) => {
       timeSeen.route = req.now;
+      timeSeen.route_us = req.now_us;
       whoSeen.route = [req.visitor, req.user];
       randomSeen.route = req.random.id("order");
       return { id, data: {} };
     },
     prefetch: (ctx: any, db: any) => {
       timeSeen.prefetch = ctx.now;
+      timeSeen.prefetch_us = ctx.now_us;
       whoSeen.prefetch = [ctx.visitor, ctx.user];
       randomSeen.prefetch = ctx.random.id("order");
       return { clock: db.query(timeQuery, ctx.now) };
     },
     handle: (ctx: any) => {
       timeSeen.handle = ctx.now;
+      timeSeen.handle_us = ctx.now_us;
       whoSeen.handle = [ctx.visitor, ctx.user];
       randomSeen.handle = ctx.random.id("order");
       return "ok";
     },
     render: (ctx: any, p: any) => {
       timeSeen.render = ctx.now;
+      timeSeen.render_us = ctx.now_us;
       whoSeen.render = [ctx.visitor, ctx.user];
       randomSeen.render = ctx.random.id("order");
       p.html("t");
@@ -301,6 +305,7 @@ const handlers: Record<string, any> = {
     prefetch: () => ({}),
     handle: (ctx: any) => {
       timeSeen.submitted = ctx.now;
+      timeSeen.submitted_us = ctx.now_us;
       whoSeen.submitted = [ctx.visitor, ctx.user];
       randomSeen.submitted = ctx.random.id("order");
       return "ok";
@@ -527,13 +532,19 @@ const randomVectors = JSON.parse(readFileSync(
 const callSeed: Uint8Array = Buffer.from(randomVectors.seed, "hex");
 const orderId: string = randomVectors.id.find((v: any) => v.name === "order").id;
 
+/** A time of `ms` whole milliseconds and some microseconds, as a CALL
+ *  carries it: `now` is `ms`, `now_us` this. */
+function micros(ms: number | bigint): bigint {
+  return BigInt(ms) * 1000n + 789n;
+}
+
 /** The context a CALL's args begin with:
- *  [now_ms: u64 BE][visitor: 16 LE][user: 16 LE][seed: 32]. */
+ *  [now_us: u64 BE][visitor: 16 LE][user: 16 LE][seed: 32]. */
 function timed(
-  nowMs: bigint, args: Uint8Array, who: Who = requestWho, seed: Uint8Array = callSeed,
+  nowUs: bigint, args: Uint8Array, who: Who = requestWho, seed: Uint8Array = callSeed,
 ): Uint8Array {
   const out = Buffer.alloc(operation_context_size + args.length);
-  out.writeBigUInt64BE(nowMs, 0);
+  out.writeBigUInt64BE(nowUs, 0);
   for (let i = 0; i < 16; i++) {
     out[8 + i] = Number((who.visitor >> BigInt(8 * i)) & 0xffn);
     out[24 + i] = Number((who.user >> BigInt(8 * i)) & 0xffn);
@@ -548,7 +559,7 @@ function timed(
 async function call(
   name: string, args: Uint8Array, who: Who = requestWho,
 ): Promise<{ flag: number; data: Uint8Array }> {
-  return callRaw(name, timed(BigInt(callNowMs), args, who));
+  return callRaw(name, timed(micros(callNowMs), args, who));
 }
 
 /** Give the sidecar a CALL whose args are exactly these, time and all. */
@@ -675,7 +686,7 @@ function submittedPrefetchArgs(operation: string, body: string): Uint8Array {
 async function submittedRun(
   operation: string, who: Who = noBrowser, nowMs = BigInt(callNowMs), seed = callSeed,
 ): Promise<{ flag: number; data: Uint8Array }> {
-  return callRaw("handle_render", timed(nowMs, handleRenderArgs(operation, 0, []), who, seed));
+  return callRaw("handle_render", timed(micros(nowMs), handleRenderArgs(operation, 0, []), who, seed));
 }
 
 /** A query parameter of type integer, as the row format writes it:
@@ -911,7 +922,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   // Two trips: route and prefetch in the first CALL, handle and render
   // in the second, each CALL carrying the operation's one time.
   clear();
-  const routed = await callRaw("route_prefetch", timed(BigInt(t1), routePrefetchArgs("/time")));
+  const routed = await callRaw("route_prefetch", timed(micros(t1), routePrefetchArgs("/time")));
   check("two trips: route is given the CALL's time", timeSeen.route === t1, `${timeSeen.route}`);
   check("two trips: prefetch is given it as ctx.now", timeSeen.prefetch === t1,
     `${timeSeen.prefetch}`);
@@ -920,27 +931,32 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
     routed.flag === ResultFlag.success && declared.indexOf(integerParam(t1)) > 0,
     `flag ${routed.flag} ${failure(routed)}`);
   const handled = await callRaw("handle_render",
-    timed(BigInt(t1), handleRenderArgs("time_phases", 1, [rowSetInteger("now", t1)])));
+    timed(micros(t1), handleRenderArgs("time_phases", 1, [rowSetInteger("now", t1)])));
   check("two trips: handle is given it as ctx.now", timeSeen.handle === t1, `${timeSeen.handle}`);
   check("two trips: render is given it as ctx.now", timeSeen.render === t1, `${timeSeen.render}`);
   check("two trips: handled", handled.flag === ResultFlag.success, failure(handled));
   check("it is a number, not a bigint or a Date", typeof timeSeen.handle === "number");
+  check("two trips: every phase is given the exact time as now_us",
+    ["route", "prefetch", "handle", "render"].every((phase) =>
+      timeSeen[`${phase}_us`] === Number(micros(t1))), JSON.stringify(timeSeen));
 
   // One trip: the server ran the query with the time it put in the CALL.
   const t2 = callNowMs + 2_000;
   clear();
   const params = Buffer.concat([Uint8Array.of(1, 1), integerParam(t2)]);
-  const one = await callRaw("handle_render", timed(BigInt(t2),
+  const one = await callRaw("handle_render", timed(micros(t2),
     handleRenderRoutedWith("time_phases", "/time", params, [rowSetInteger("now", t2)])));
   check("one trip: handled", one.flag === ResultFlag.success, failure(one));
   check("one trip: route, handle and render are all given the CALL's time",
     timeSeen.route === t2 && timeSeen.handle === t2 && timeSeen.render === t2,
     JSON.stringify(timeSeen));
+  check("one trip: and as now_us", ["route", "handle", "render"].every((phase) =>
+    timeSeen[`${phase}_us`] === Number(micros(t2))), JSON.stringify(timeSeen));
   // A query the server ran at another time is for another moment: its
   // rows are refused, and the sidecar declares the query again.
   clear();
   const stale = Buffer.concat([Uint8Array.of(1, 1), integerParam(t2 - 1)]);
-  const refused = await callRaw("handle_render", timed(BigInt(t2),
+  const refused = await callRaw("handle_render", timed(micros(t2),
     handleRenderRoutedWith("time_phases", "/time", stale, [rowSetInteger("now", t2 - 1)])));
   check("one trip: rows the server read at another time are refused (two trips)",
     refused.flag === ResultFlag.rerouted && timeSeen.handle === undefined,
@@ -952,6 +968,15 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   const completed = await submittedRun("time_submitted", noBrowser, BigInt(t3));
   check("a submitted operation's handle is given its CALL's time", timeSeen.submitted === t3,
     `flag ${completed.flag} ${failure(completed)} ${timeSeen.submitted}`);
+  check("and as now_us", timeSeen.submitted_us === Number(micros(t3)), `${timeSeen.submitted_us}`);
+
+  // The last time this SDK reads exactly, and one whose millisecond is
+  // rounded down.
+  const last = operationContextRead(timed(BigInt(Number.MAX_SAFE_INTEGER), new Uint8Array(0)));
+  check("the last time read exactly", last.now_us === Number.MAX_SAFE_INTEGER &&
+    last.now === 9_007_199_254_740, `${last.now} ${last.now_us}`);
+  const end = operationContextRead(timed(8_999_999_999_999_999n, new Uint8Array(0)));
+  check("a millisecond's last microsecond is in it", end.now === 8_999_999_999_999, `${end.now}`);
 
   // A CALL with no time, or one that is not a time, runs no phase.
   clear();
@@ -960,7 +985,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("a time of zero fails the CALL", zero.includes("not a time"), zero);
   const past = failure(await callRaw("handle_render", timed(BigInt(Number.MAX_SAFE_INTEGER) + 1n,
     handleRenderArgs("time_phases", 1, [rowSetInteger("now", 0)]))));
-  check("a time past 2^53 ms fails the CALL", past.includes("not a time"), past);
+  check("a time past 2^53 us fails the CALL", past.includes("not a time"), past);
   const short = failure(await callRaw("handle_render", new Uint8Array(39)));
   check("args too short for a context fail the CALL", short.includes("has no context"), short);
   check("and no phase ran", Object.keys(timeSeen).length === 0, JSON.stringify(timeSeen));
@@ -991,7 +1016,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   // One trip, another seed: route, handle and render agree, on another value.
   clear();
   const params = Buffer.concat([Uint8Array.of(1, 1), integerParam(callNowMs)]);
-  const one = await callRaw("handle_render", timed(BigInt(callNowMs),
+  const one = await callRaw("handle_render", timed(micros(callNowMs),
     handleRenderRoutedWith("time_phases", "/time", params, [rowSetInteger("now", callNowMs)]),
     requestWho, otherSeed));
   check("random, one trip: handled", one.flag === ResultFlag.success, failure(one));
@@ -1010,7 +1035,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
   check("random: a submitted operation draws from its CALL's seed",
     randomSeen.submitted === orderId,
     `flag ${completed.flag} ${failure(completed)} ${randomSeen.submitted}`);
-  const cron = await callRaw("handle_render", timed(BigInt(callNowMs),
+  const cron = await callRaw("handle_render", timed(micros(callNowMs),
     handleRenderArgs("cron_sweep", 1, [rowSetInteger("now", callNowMs)]), noBrowser, otherSeed));
   check("random: a cron's run draws from its CALL's seed",
     cron.flag === ResultFlag.success && randomSeen.cron === otherId,
@@ -1018,7 +1043,7 @@ function writeCount(answer: { flag: number; data: Uint8Array }): number {
 
   // A seed of zeros is no operation's: the CALL fails, and no phase runs.
   clear();
-  const unseeded = failure(await callRaw("handle_render", timed(BigInt(callNowMs),
+  const unseeded = failure(await callRaw("handle_render", timed(micros(callNowMs),
     handleRenderArgs("time_phases", 1, [rowSetInteger("now", callNowMs)]), requestWho,
     new Uint8Array(32))));
   check("random: a seed of zeros fails the CALL", unseeded.includes("seed is all zeros"),

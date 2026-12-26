@@ -146,6 +146,18 @@ comptime {
 /// HMAC-SHA256 key length for cookie signing.
 pub const auth_key_length: u32 = 32;
 
+/// How far the mutations' time may be ahead of the server's clock before
+/// the log says so, once (`StateMachine.mutation_issue`). Not a limit of
+/// the lead: nothing is refused past it. The lead comes from a clock set
+/// back: a write moves the time on by a microsecond, so writes alone
+/// lead by less than a tick. What it bounds: how long a handler can
+/// compare a time a write recorded with a read's `now` and be wrong with
+/// nothing said. Why 60 s: a clock kept by NTP steps by far less, and the
+/// shortest expiry a shop gives (a login code) is minutes. The same
+/// minute a cookie's stamp may be ahead (`session_issued_ahead_max_ms`),
+/// for the same reason.
+pub const mutation_ahead_log_ms: i64 = 60 * std.time.ms_per_s;
+
 /// How long a sign-in lasts: a cookie that names a user and was issued
 /// more than this before the time its request is resolved names nobody
 /// (the same visitor, signed out; its cookie is rewritten so).

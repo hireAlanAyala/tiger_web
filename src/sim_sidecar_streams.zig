@@ -924,7 +924,7 @@ test "streams: a write to a table its page read sends it again, one to another t
     // time of its own.
     const call = h.sidecar.call_times[h.sidecar.call_times_count - 1];
     try std.testing.expectEqual(@as(u128, 1), call.visitor);
-    try std.testing.expect(call.now_ms > h.sidecar.call_times[0].now_ms);
+    try std.testing.expect(call.now_us > h.sidecar.call_times[0].now_us);
     try std.testing.expectEqual(@as(u64, 0), metric(&h, .stream_rerenders_failed));
     try std.testing.expectEqual(@as(u32, 1), streams_open(&h));
 }
@@ -1195,13 +1195,14 @@ test "streams: one re-render at a time, round robin, each stream at most once a 
     for (h.sidecar.call_times[calls_first..h.sidecar.call_times_count]) |call| {
         if (call.visitor == 1) continue;
         visitors[count] = call.visitor;
-        times[count] = call.now_ms;
+        times[count] = call.now_us;
         count += 1;
     }
     try std.testing.expectEqual(@as(u32, 6), count);
     try std.testing.expectEqualSlices(u128, &.{ 0xa, 0xb, 0xc, 0xa, 0xb, 0xc }, &visitors);
     for (0..3) |index| {
-        try std.testing.expect(times[index + 3] - times[index] >= constants.live_render_gap_ms);
+        const gap_ms = @divFloor(times[index + 3] - times[index], std.time.us_per_ms);
+        try std.testing.expect(gap_ms >= constants.live_render_gap_ms);
     }
     run_server_and_sidecar(&h, 4);
     for (0..3) |index| {

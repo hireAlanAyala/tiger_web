@@ -287,11 +287,12 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 ## The time: `now`
 
 Each of the four functions is given the time of the action: `req.now`
-in `route`, `ctx.now` in `prefetch`, `handle` and `render`. It is a number of milliseconds since 1970 (Unix time), what
-`Date.now()` returns, so `new Date(ctx.now)` works. Your code runs in
-UTC, whatever the machine's time zone or `TZ` is, workers and replay
-too: `getHours()`, `new Date(2026, 0, 1)` and `toLocaleString()` mean
-UTC. For another zone, name it:
+in `route`, `ctx.now` in `prefetch`, `handle` and `render`. It is a
+number of milliseconds since 1970 (Unix time), what `Date.now()`
+returns, so `new Date(ctx.now)` works. Your code runs in UTC, whatever
+the machine's time zone or `TZ` is, workers and replay too:
+`getHours()`, `new Date(2026, 0, 1)` and `toLocaleString()` mean UTC.
+For another zone, name it:
 `toLocaleString("en-US", { timeZone: "Europe/Berlin" })`.
 
 The server takes it once, when the action starts, and gives the same
@@ -313,10 +314,50 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 Use it instead of `Date.now()`. A handler that reads the system clock
 gets a different time in each function, and a test cannot set it.
 
-It is the clock as it is, not an ordering: two actions can have the
-same `now`, and when the machine's clock is set back a later action
-can have an earlier one. Do not use it as a unique key or to order
-writes.
+### Which write came first: `now_us`
+
+The times of actions that write never go back, even when the machine's
+clock is set back: a row a later action made never has an earlier `now`.
+Two actions in the same millisecond have the same `now`, though, and a
+busy server runs many in one.
+
+`ctx.now_us` (`req.now_us` in `route`) is the same time to the
+microsecond, and no two actions that write have the same one. The later
+write always has the larger. Store it where the order matters: the
+newest row, or what changed since a page last looked.
+
+```ts
+// [handle] .edit_note
+db.execute("UPDATE notes SET text = ?2, changed_us = ?3 WHERE id = ?1",
+  ctx.id, ctx.data.text, ctx.now_us);
+```
+
+```ts
+// Every note changed since the last one seen, and none missed.
+db.queryAll("SELECT id, text, changed_us FROM notes WHERE changed_us > ?1 ORDER BY changed_us LIMIT 100",
+  ctx.data.seen_us);
+```
+
+The same query on `now` can miss a note for good: one written later in
+the very millisecond last seen is not greater than it. Use `now` for
+what a clock says (an expiry, a date on a page) and `now_us` for an
+order. Rows one action writes share both; for a key, use
+`ctx.random.id`.
+
+### A time ahead of the clock
+
+An action that only reads gets the clock as it is. It can be earlier
+than a time a row holds, when the machine's clock was ahead and has been
+set back: the times of writes then move on by almost nothing until the
+clock has caught up. Past a minute the server logs it, once:
+`mutation time: ... ms ahead of the clock`.
+
+So a page that shows how long ago something happened, from
+`ctx.now - row.created_at`, should take a negative answer as "just now".
+
+After a restart the server goes on from the last time its log holds. If
+the log was lost with the machine, or removed, it goes on from the
+clock.
 
 A `prefetch` may pass `ctx.now` to a query as it is, and the query still
 runs in one round trip:
@@ -325,8 +366,9 @@ runs in one round trip:
 return { due: db.queryAll("SELECT id FROM reminders WHERE send_at <= ?1", ctx.now) };
 ```
 
-Arithmetic on it (`ctx.now - 86_400_000`) gives the right value too,
-but the build does not read it, so the action takes two round trips.
+Arithmetic on it (`ctx.now - 86_400_000`) and `ctx.now_us` give the
+right value too, but the build does not read them, so the action takes
+two round trips.
 The action a worker names, and its failure action, are given
 their own `ctx.now`, the time they run; the worker function itself is
 not given one ([workers](workers.md)).

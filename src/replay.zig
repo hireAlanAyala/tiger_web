@@ -520,7 +520,7 @@ pub fn entry_replays(hdr: *const EntryHeader) bool {
 
 /// Replay one whole entry in a transaction of its own, as the server
 /// committed it: its writes, then the revocation it recorded
-/// (`tiger_web_revoked`, pruned from the entry's timestamp as the
+/// (`tiger_web_revoked`, pruned by what the entry carries, as the
 /// server pruned it: `revocations.prune_below_ms`). Rolled back, and
 /// false, when a write fails or the entry is not one a server writes.
 pub fn replay_entry(storage: *Storage, entry: []const u8) bool {
@@ -534,7 +534,7 @@ pub fn replay_entry(storage: *Storage, entry: []const u8) bool {
     var ok = execute_entry_writes(storage, body, hdr.write_count);
     if (ok) {
         if (revoke) |cutoff| {
-            const prune_ms = revocations.prune_below_ms(hdr.timestamp);
+            const prune_ms = revocations.prune_below_ms(hdr.timestamp, cutoff.before_ms);
             ok = prune_ms <= cutoff.before_ms and
                 storage.revoke_write(cutoff.user, cutoff.before_ms, prune_ms);
         }

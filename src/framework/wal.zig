@@ -42,8 +42,9 @@
 //!   [u128 parent]         previous entry's checksum (hash chain)
 //!   [u64 op]              sequential counter
 //!   [i64 timestamp]       seconds since the epoch: the operation's time
-//!                         (`PipelineSlot.now_ms`), or the server's clock
-//!                         for a dispatch's end it records itself
+//!                         (`PipelineSlot.now_us`), which never goes back
+//!                         from one mutation to the next, or the server's
+//!                         clock for a dispatch's end it records itself
 //!   [u64 completes_op]    dispatch op this entry resolves (0 = none)
 //!   [u32 entry_len]       total bytes including this header
 //!   [u16 operation]       Operation enum value
@@ -547,6 +548,17 @@ pub const EntryHeader = extern struct {
             flags == @intFromEnum(EntryFlags.completion_failure);
     }
 
+    /// The entry is a mutation's, written in its transaction: its
+    /// timestamp is the operation's time. The others are the server's
+    /// own, at its clock's. Read from disk too, so the flag is compared
+    /// as a number.
+    pub fn of_mutation(self: *const EntryHeader) bool {
+        const flags = @intFromEnum(self.entry_flags);
+        return flags == @intFromEnum(EntryFlags.normal) or
+            flags == @intFromEnum(EntryFlags.completion) or
+            flags == @intFromEnum(EntryFlags.completion_failure);
+    }
+
     /// The body's writes and dispatches: the body without the
     /// revocation that ends it. Null when the entry, read from disk,
     /// says it has one and is too short for it, or has a `revoke` byte
@@ -651,6 +663,13 @@ pub fn WalType(comptime Operation: type) type {
         /// entry is appended until it has (`transaction_committed`).
         op_uncommitted: u64,
 
+        /// The latest timestamp of a mutation's entry (`of_mutation`):
+        /// in the file at the start, among the entries kept, and since
+        /// then of the transactions that commit, their entry written or
+        /// not (`disabled`). Seconds; 0 when there is none. No later
+        /// mutation's entry is before it.
+        mutation_timestamp_s: i64,
+
         /// An assembled entry: its place, and the checksum the marker
         /// is given (0 while the log takes no writes).
         pub const Prepared = struct {
@@ -658,6 +677,7 @@ pub fn WalType(comptime Operation: type) type {
             checksum: u128,
             entry_len: u32,
             worker: bool,
+            timestamp: i64,
         };
 
         /// The first entry: a sentinel at op 0 that carries the
@@ -723,6 +743,7 @@ pub fn WalType(comptime Operation: type) type {
             op: u64,
             parent: u128,
             recovery: Recovery,
+            mutation_timestamp_s: i64,
         };
 
         /// Nothing was changed by a start that ends in one of these.
@@ -900,6 +921,7 @@ pub fn WalType(comptime Operation: type) type {
                 .prepared = null,
                 .op_uncommitted = 0,
                 .migration = 0,
+                .mutation_timestamp_s = result.mutation_timestamp_s,
             };
             wal.invariants();
             return wal;
@@ -968,6 +990,7 @@ pub fn WalType(comptime Operation: type) type {
                 .op = identity.marker_op + 1,
                 .parent = root.header.checksum,
                 .recovery = recovery,
+                .mutation_timestamp_s = 0,
             };
         }
 
@@ -1095,7 +1118,12 @@ pub fn WalType(comptime Operation: type) type {
             }
             const op_last = @max(scan.op_last, identity.marker_op);
             log.info("recovered: entries={d} next_op={d}", .{ scan.entries, op_last + 1 });
-            return .{ .op = op_last + 1, .parent = scan.checksum_last, .recovery = recovery };
+            return .{
+                .op = op_last + 1,
+                .parent = scan.checksum_last,
+                .recovery = recovery,
+                .mutation_timestamp_s = scan.mutation_timestamp_s,
+            };
         }
 
         fn marker_missing_report(marker_op: u64, op_last: u64) void {
@@ -1172,6 +1200,8 @@ pub fn WalType(comptime Operation: type) type {
             uncommitted_op: u64 = 0,
             /// `Recovery.resolves_unmatched`.
             resolves_unmatched: u32 = 0,
+            /// `Wal.mutation_timestamp_s`, of the entries kept.
+            mutation_timestamp_s: i64 = 0,
             /// The entry of a kind its version does not have that ended
             /// the scan: the start is refused.
             kind_unknown: ?KindUnknown = null,
@@ -1244,6 +1274,12 @@ pub fn WalType(comptime Operation: type) type {
                     }
                 }
 
+                // The latest, and not the last: a log written before
+                // mutations' times only went forward may hold an earlier
+                // one after it.
+                if (hdr.of_mutation()) {
+                    scan.mutation_timestamp_s = @max(scan.mutation_timestamp_s, hdr.timestamp);
+                }
                 scan.checksum_last = hdr.checksum;
                 scan.op_last = hdr.op;
                 scan.entries += 1;
@@ -1769,6 +1805,10 @@ pub fn WalType(comptime Operation: type) type {
                 return .log_off;
             }
             wal.op_uncommitted = prepared.op;
+            // Only its COMMIT is left, and one that fails stops the
+            // process. An entry refused above leaves this as it was.
+            assert(prepared.timestamp >= wal.mutation_timestamp_s);
+            wal.mutation_timestamp_s = prepared.timestamp;
             return .written;
         }
 
@@ -1880,6 +1920,9 @@ pub fn WalType(comptime Operation: type) type {
             assert(hdr.revoke == 0);
             assert(hdr.migration == 0);
             hdr.migration = wal.migration;
+            // Pair: `StateMachine.mutation_committed` asserts the same of
+            // the times in microseconds, strictly.
+            if (hdr.of_mutation()) assert(hdr.timestamp >= wal.mutation_timestamp_s);
             if (revoke) |cutoff| {
                 assert(hdr.entry_flags == .normal or hdr.entry_flags.in_transaction());
                 assert(cutoff.user != 0);
@@ -1897,6 +1940,7 @@ pub fn WalType(comptime Operation: type) type {
                     .checksum = 0,
                     .entry_len = 0,
                     .worker = hdr.worker_related(),
+                    .timestamp = hdr.timestamp,
                 };
                 return;
             }
@@ -1955,6 +1999,7 @@ pub fn WalType(comptime Operation: type) type {
                 .checksum = hdr.checksum,
                 .entry_len = entry_len,
                 .worker = hdr.worker_related(),
+                .timestamp = hdr.timestamp,
             };
         }
 

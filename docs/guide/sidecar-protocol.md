@@ -438,7 +438,7 @@ The args of every CALL of an operation (`route_prefetch`,
 (`operation_context_size`):
 
 ```
-[now_ms: u64 BE]              — milliseconds since the Unix epoch, never 0
+[now_us: u64 BE]              — microseconds since the Unix epoch, never 0
 [visitor: 16 bytes LE]        — the browser's id; 0 for a submitted operation or a cron's run
 [user: 16 bytes LE]           — the user signed in; 0 for nobody (always 0 when visitor is)
 [seed: 32 bytes]              — the operation's randomness; never all zeros
@@ -447,22 +447,24 @@ The args of every CALL of an operation (`route_prefetch`,
 ```
 
 The server reads its clock once a tick and an operation takes that
-reading when it starts. Every CALL of that operation carries the same
+reading when it starts; one that may write takes one microsecond after
+the last time given to such an operation when that is later. Every CALL of that operation carries the same
 value: the two of a two-trip request agree, however long they are
-apart. The adapter gives it to each function of the operation as
-`now` (`req.now`, `ctx.now`); a handler uses it instead of
-the system clock. The operation submitted for a worker's end is an
+apart. The adapter gives it to each function of the operation twice:
+as `now` (`req.now`, `ctx.now`), whole milliseconds, the value divided by
+1,000 and rounded down, and as `now_us`, the value itself. A handler
+uses them instead of the system clock. The operation submitted for a worker's end is an
 operation of its own, with its own time. Worker CALLs carry none.
 
-It is the wall clock, not an ordering: two operations may carry the
-same time, and a later one an earlier time after the clock is set back.
-It is not clamped. The server's log entry for the operation is stamped
+The times of operations that write are strictly increasing, in the order
+they commit; their `now` may repeat, and never goes back. A read's is the wall clock: two reads may carry the same time,
+and a later one an earlier time after the clock is set back. The server's log entry for the operation is stamped
 with it, in seconds (rounded down). A value an adapter cannot give its
 handlers exactly (the TypeScript SDK: 0, or past 2^53) is refused as a
 failure.
 
 A prefetch parameter whose manifest source is `{ "source": "now" }` is
-this value, written as an integer: the server writes it into the params
+`now`, in milliseconds, written as an integer: the server writes it into the params
 of a 1-RT `handle_render`, and the adapter works it out from the time
 it was sent.
 

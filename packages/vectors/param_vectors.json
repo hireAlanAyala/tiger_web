@@ -20,7 +20,7 @@
     {"name": "true is the integer 1", "value": {"boolean": true}, "hex": "010100000000000000"},
     {"name": "false is the integer 0", "value": {"boolean": false}, "hex": "010000000000000000"}
   ],
-  "request": {"id": "0102030405060708090a0b0c0d0e0f10", "path": "/products/blue%20mugs", "path_params": {"slug": "blue mugs"}, "query": "q=a+b&page=", "body": "{\"name\":\"Mug \\\"Big\\\"\",\"empty\":\"\",\"items\":[{\"pid\":\"a1\"},{\"pid\":\"b2\"}]}", "now_ms": "1765000000123", "visitor": "000000000000000000000000000000ab", "user": "0000000000000000000000000000beef"},
+  "request": {"id": "0102030405060708090a0b0c0d0e0f10", "path": "/products/blue%20mugs", "path_params": {"slug": "blue mugs"}, "query": "q=a+b&page=", "body": "{\"name\":\"Mug \\\"Big\\\"\",\"empty\":\"\",\"items\":[{\"pid\":\"a1\"},{\"pid\":\"b2\"}]}", "now_us": "1765000000123456", "visitor": "000000000000000000000000000000ab", "user": "0000000000000000000000000000beef"},
   "sources": [
     {"name": "the request's id: 32 lowercase hex digits", "source": "id", "field": "", "absent": "null_value", "value": {"text": "0102030405060708090a0b0c0d0e0f10"}, "hex": "0300203031303230333034303530363037303830393061306230633064306530663130"},
     {"name": "the id of zero", "source": "zero_id", "field": "", "absent": "null_value", "value": {"text": "00000000000000000000000000000000"}, "hex": "0300203030303030303030303030303030303030303030303030303030303030303030"},

@@ -33,7 +33,7 @@ pub fn assemble_query_params(
     param_buf: *[4096]u8,
 ) ?struct { len: usize, count: u8 } {
     assert(msg.operation != .root);
-    assert(context.now_ms > 0);
+    assert(context.now_us > 0);
     const proto = @import("protocol.zig");
     const id_zero = "0" ** 32;
     var pos: usize = 0;
@@ -113,11 +113,12 @@ pub fn assemble_query_params(
             .literal_int => {
                 pos = param_write_integer(param_buf, pos, p.int_val) orelse return null;
             },
-            // An integer, as the SDK writes the number `ctx.now`
+            // An integer of milliseconds, as the SDK writes the number `ctx.now`
             // (serde.ts, `writeTypedParam`): the sidecar's check of
             // these parameters compares the bytes.
             .now => {
-                pos = param_write_integer(param_buf, pos, context.now_ms) orelse return null;
+                const now_ms = @divFloor(context.now_us, std.time.us_per_ms);
+                pos = param_write_integer(param_buf, pos, now_ms) orelse return null;
             },
             // The ids as the SDK gives them (32 lowercase hex, as `id`):
             // text, the bytes the sidecar's check compares. No visitor
@@ -273,7 +274,8 @@ test "assemble_query_params: ctx.now is the operation's time, an integer as the 
         &params,
         &msg,
         &.{
-            .now_ms = now_ms,
+            // The microseconds past the millisecond are not in it.
+            .now_us = now_ms * std.time.us_per_ms + 999,
             .visitor = 1,
             .user = 0,
             .seed = @splat(0x5e),
@@ -309,7 +311,7 @@ test "assemble_query_params: ctx.visitor and ctx.user are the context's ids; no 
     var param_buf: [4096]u8 = undefined;
 
     const signed_in = assemble_query_params(Message, &params, &msg, &.{
-        .now_ms = 1,
+        .now_us = 1,
         .visitor = 0xab,
         .user = 0x0102030405060708090a0b0c0d0e0f10,
         .seed = @splat(0x5e),
@@ -323,7 +325,7 @@ test "assemble_query_params: ctx.visitor and ctx.user are the context's ids; no 
     try std.testing.expectEqualStrings("0102030405060708090a0b0c0d0e0f10", param_buf[38..70]);
 
     const signed_out = assemble_query_params(Message, &params, &msg, &.{
-        .now_ms = 1,
+        .now_us = 1,
         .visitor = 0xab,
         .user = 0,
         .seed = @splat(0x5e),
@@ -345,7 +347,7 @@ fn test_query_assemble(
     };
     const msg: Message = .{ .operation = .list, .id = 0 };
     const context: @import("protocol.zig").OperationContext = .{
-        .now_ms = 1,
+        .now_us = 1,
         .visitor = 1,
         .user = 0,
         .seed = @splat(0x5e),
@@ -672,7 +674,7 @@ test "param vectors: the bytes of each value, source and list, as committed" {
     const Message = struct { operation: enum { root, list }, id: u128 };
     const message: Message = .{ .operation = .list, .id = 0x0102030405060708090a0b0c0d0e0f10 };
     const context: protocol.OperationContext = .{
-        .now_ms = 1_765_000_000_123,
+        .now_us = 1_765_000_000_123_456,
         .visitor = 0xab,
         .user = 0xbeef,
         .seed = @splat(0x5e),
@@ -689,9 +691,9 @@ test "param vectors: the bytes of each value, source and list, as committed" {
         "\"path\": \"/products/blue%20mugs\", \"path_params\": {{\"slug\": \"blue mugs\"}}, " ++
         "\"query\": \"{s}\", \"body\": ", .{ message.id, query });
     try std.json.stringify(body, .{}, writer);
-    try writer.print(", \"now_ms\": \"{d}\", \"visitor\": \"{x:0>32}\", " ++
+    try writer.print(", \"now_us\": \"{d}\", \"visitor\": \"{x:0>32}\", " ++
         "\"user\": \"{x:0>32}\"}},\n" ++
-        "  \"sources\": [", .{ context.now_ms, context.visitor, context.user });
+        "  \"sources\": [", .{ context.now_us, context.visitor, context.user });
     for (param_vector_sources, 0..) |row, index| {
         var param_buf: [4096]u8 = undefined;
         const assembled = assemble_query_params(

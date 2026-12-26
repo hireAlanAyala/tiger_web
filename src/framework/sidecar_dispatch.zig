@@ -127,7 +127,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// Build handle_render args. Single definition of the layout, shared
         /// by the 1-RT direct write and the 2-RT second CALL:
         ///
-        ///   [now_ms:8 BE][visitor:16 LE][user:16 LE][seed:32][operation:2 BE][id:16 LE]
+        ///   [now_us:8 BE][visitor:16 LE][user:16 LE][seed:32][operation:2 BE][id:16 LE]
         ///   [route_len:2 BE][method:1][path: route_len - 1]
         ///   [params_len:2 BE][params]
         ///   [body_len:2 BE][body]
@@ -142,7 +142,7 @@ pub fn HandleRenderType(comptime body_max: u32) type {
         /// produce the handler's own, then checks `params` against them (see
         /// `Route`).
         pub fn build_args(buffer: []u8, args: *const Args) usize {
-            assert(args.context.now_ms > 0);
+            assert(args.context.now_us > 0);
             assert(args.operation != 0); // root (0 in every project) is never dispatched.
             assert(args.body.len <= body_max);
             assert(args.rows_data.len <= rows_max);
@@ -332,7 +332,7 @@ pub fn submitted_prefetch_args_max(comptime body_max: u32) usize {
 ///
 ///   [context:92][operation:2 BE][id:16 LE][body_len:2 BE][body]
 pub fn build_submitted_prefetch_args(buffer: []u8, args: *const SubmittedPrefetch) usize {
-    assert(args.context.now_ms > 0);
+    assert(args.context.now_us > 0);
     // No browser: a submitted operation is the server's, not a visitor's.
     assert(args.context.visitor == 0);
     assert(args.context.user == 0);
@@ -391,7 +391,7 @@ const testing = struct {
 
     fn context(visitor: u128) protocol.OperationContext {
         return .{
-            .now_ms = 1_765_000_000_123,
+            .now_us = 1_765_000_000_123,
             .visitor = visitor,
             .user = 0,
             .seed = @splat(0x5e),

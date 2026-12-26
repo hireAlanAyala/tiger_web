@@ -55,7 +55,9 @@ fn call_last(h: *TestHarness) Who {
 }
 
 /// The cookie a response sets: it names `expected`, and is stamped at
-/// a time the server's clock has been at, not before the tests' start.
+/// a time the server's clock has been at, not before the tests' start:
+/// or, with a revoke, a millisecond after its cutoff, which is that time
+/// (`Revocations.stamp`).
 fn cookie_naming(
     h: *const TestHarness,
     resp: sim_io.SimIO.HttpResponse,
@@ -64,7 +66,7 @@ fn cookie_naming(
     const cookie = (try resp.cookie()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(expected, who(cookie));
     try std.testing.expect(cookie.issued_ms >= sim_io.cookie_issued_ms);
-    try std.testing.expect(cookie.issued_ms <= h.server.state_machine.now_ms);
+    try std.testing.expect(cookie.issued_ms <= h.server.state_machine.now_ms + 1);
     return cookie;
 }
 

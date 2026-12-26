@@ -6,7 +6,9 @@
 //! writes. Were it broken, two read-modify-writes would read the same
 //! rows and the second to commit would overwrite the first with values
 //! computed from the old rows: every request answered ok, some updates
-//! lost. `sidecar_answer_fuzz.zig` keeps one request in flight and
+//! lost. And they commit in the order of the times they were given,
+//! which each had before the first of its CALLs, while their first round
+//! trips overlap and end in any order. `sidecar_answer_fuzz.zig` keeps one request in flight and
 //! checks each answer is applied exactly, which a stale answer applied
 //! exactly passes; this fuzzer is the randomized test of the rule.
 //!
@@ -21,7 +23,10 @@
 //!   (`transfer_inventory`: the server runs its prefetch), which the
 //!   sidecar may reroute to two (`create_order`);
 //! - a transfer on two round trips (`POST /orders`, `create_order`,
-//!   whose queries the sidecar declares);
+//!   whose queries the sidecar declares), or a request the server cannot
+//!   tell from one, whose `route` answers `list_products`: a read on a
+//!   path a mutation has too, which is given a time and a place among the
+//!   mutations and leaves it;
 //! - a read of one account (`get_product_inventory`, one trip) or of
 //!   all: on one trip (`GET /`, `page_load_dashboard`, whose products
 //!   the server reads ahead), which the sidecar may reroute to
@@ -34,7 +39,8 @@
 //!
 //! The build gives this binary two pipeline slots (`sidecar_sim_options`
 //! in `build.zig`): that bounds what is at the sidecar at once; the
-//! other requests wait in the server's queues, mutations for the turn.
+//! other requests wait in the server's queues. Mutations wait for the
+//! turn there, or in their slots, their first round trip over.
 //!
 //! The simulated sidecar answers each CALL after a random delay, the
 //! CALLs due in one step in a random order, and computes each answer
@@ -66,6 +72,14 @@
 //! answered (the response timeout ends the sidecar), the sidecar
 //! process ending with requests in flight, a client that goes away with
 //! its request in flight.
+//!
+//! Time (`docs/internal/decision-operation-time.md`). The server's clock
+//! is set back and forward by up to an hour, with mutations in flight.
+//! Each mutation the log commits has a time after the one before it
+//! (to the microsecond, from its CALLs; the entry holds its second);
+//! every CALL of one request carries one time; and a read's is a time
+//! the clock showed, whatever the mutations' is, unless its path was a
+//! mutation's too.
 //!
 //! Streams (`docs/internal/decision-live-updates.md`). Up to eight watchers, each
 //! of a visitor of its own, keep a stream open on one account's read
@@ -468,12 +482,18 @@ const RequestKind = enum {
     read_one,
     read_all_one_trip,
     read_all_two_trips,
+    /// Of all, on two round trips, sent as a two-trip transfer is.
+    read_all_shared_path,
     native,
 
     fn mutation(kind: RequestKind) bool {
         return switch (kind) {
             .transfer_one_trip, .transfer_two_trips, .native => true,
-            .read_one, .read_all_one_trip, .read_all_two_trips => false,
+            .read_one,
+            .read_all_one_trip,
+            .read_all_two_trips,
+            .read_all_shared_path,
+            => false,
         };
     }
 
@@ -481,6 +501,11 @@ const RequestKind = enum {
         return kind == .transfer_one_trip or kind == .transfer_two_trips;
     }
 };
+
+const clock_max = 4096;
+comptime {
+    assert(clock_max > request_ticks_max + 64);
+}
 
 const Request = struct {
     tag: u64,
@@ -500,6 +525,8 @@ const Request = struct {
     /// The sidecar answered its one trip `rerouted`: it commits as
     /// `create_order`.
     rerouted: bool = false,
+    /// The time its CALLs carried, once one was seen: a transfer's.
+    now_us: ?i64 = null,
 
     const State = enum {
         in_flight,
@@ -589,6 +616,8 @@ const Swarm = struct {
     sidecar_restart: PRNG.Ratio,
     /// Each step: a client with a request in flight goes away.
     client_leaves: PRNG.Ratio,
+    /// Each step: the wall clock is set to another time.
+    clock_step: PRNG.Ratio,
 
     fn init(prng: *PRNG) Swarm {
         var request = fuzz.random_enum_weights(prng, RequestKind);
@@ -611,6 +640,7 @@ const Swarm = struct {
             .call_silent = fault_choose(prng, .{ 2_000, 300 }),
             .sidecar_restart = fault_choose(prng, .{ 2_000, 300 }),
             .client_leaves = fault_choose(prng, .{ 500, 50 }),
+            .clock_step = fault_choose(prng, .{ 200, 10 }),
         };
     }
 };
@@ -648,9 +678,13 @@ const Stats = struct {
     calls_silent: u64 = 0,
     sidecar_restarts: u64 = 0,
     kills: u64 = 0,
-    /// Steps that ended with a mutation waiting for the turn: the turn
-    /// was contended, and the rule had something to exclude.
+    /// Steps that ended with a mutation waiting for the turn, in its
+    /// slot or before it has one: the turn was contended, and the rule
+    /// had something to exclude.
     turn_waits: u64 = 0,
+    /// Steps that ended with the first round trips of two or more
+    /// mutations out at once.
+    first_trips_overlap: u64 = 0,
     /// Steps that ended with both pipeline slots busy.
     slots_full: u64 = 0,
     streams_opened: u64 = 0,
@@ -661,6 +695,9 @@ const Stats = struct {
     streams_ended: u64 = 0,
     stream_events: u64 = 0,
     watcher_leaves: u64 = 0,
+    clock_steps: u64 = 0,
+    /// Transfers committed at a time the clock had not reached.
+    commits_ahead: u64 = 0,
 };
 
 /// A CALL the sidecar has seen and not answered yet: one per slot.
@@ -696,6 +733,12 @@ const Env = struct {
 
     /// Ticks since the start: the fuzzer's clock.
     ticks: u64,
+    /// The wall clock's readings by the server, one a tick: a ring, by
+    /// `ticks`, longer than a CALL is out.
+    clock: [clock_max]i64,
+    /// The time of the last mutation the log committed, or the least it
+    /// can have been (a native one's CALL is not seen).
+    mutation_last_us: i64,
     answer: []u8,
     expected: []u8,
     stats: Stats,
@@ -725,28 +768,47 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         "commits_transfer={d} commits_native={d} refusals={d} reads={d} " ++
         "nothing_applied={d} failed={d} saved_not_shown={d} abandoned={d} reroutes={d} " ++
         "handle_failures={d} write_failures={d} calls_silent={d} sidecar_restarts={d} " ++
-        "kills={d} turn_waits={d} slots_full={d}", .{
-        env.swarm.clients_count, env.swarm.accounts_count, stats.requests,
-        stats.done,              stats.commits_transfer,   stats.commits_native,
-        stats.refusals,          stats.reads,              stats.nothing_applied,
-        stats.failed,            stats.saved_not_shown,    stats.abandoned,
-        stats.reroutes,          stats.handle_failures,    stats.write_failures,
-        stats.calls_silent,      stats.sidecar_restarts,   stats.kills,
-        stats.turn_waits,        stats.slots_full,
+        "kills={d} turn_waits={d} first_trips_overlap={d} slots_full={d}", .{
+        env.swarm.clients_count, env.swarm.accounts_count,  stats.requests,
+        stats.done,              stats.commits_transfer,    stats.commits_native,
+        stats.refusals,          stats.reads,               stats.nothing_applied,
+        stats.failed,            stats.saved_not_shown,     stats.abandoned,
+        stats.reroutes,          stats.handle_failures,     stats.write_failures,
+        stats.calls_silent,      stats.sidecar_restarts,    stats.kills,
+        stats.turn_waits,        stats.first_trips_overlap, stats.slots_full,
     });
     log.info("mutation turn fuzz: watchers={d} streams_opened={d} streams_retried={d} " ++
         "streams_ended={d} stream_events={d} watcher_leaves={d}", .{
         env.swarm.watchers_count, stats.streams_opened, stats.streams_retried,
         stats.streams_ended,      stats.stream_events,  stats.watcher_leaves,
     });
+    log.info("mutation turn fuzz: clock_steps={d} commits_ahead={d} ahead_us={d}", .{
+        stats.clock_steps,
+        stats.commits_ahead,
+        env.sm.mutation_ahead_us(),
+    });
     const weights = env.swarm.request;
     log.info("mutation turn fuzz: weights transfer_one_trip={d} transfer_two_trips={d} " ++
-        "read_one={d} read_all_one_trip={d} read_all_two_trips={d} native={d}", .{
+        "read_one={d} read_all_one_trip={d} read_all_two_trips={d} " ++
+        "read_all_shared_path={d} native={d}", .{
         weights.transfer_one_trip, weights.transfer_two_trips, weights.read_one,
-        weights.read_all_one_trip, weights.read_all_two_trips, weights.native,
+        weights.read_all_one_trip, weights.read_all_two_trips, weights.read_all_shared_path,
+        weights.native,
     });
     assert(stats.done >= events_max);
+    // First trips of mutations overlap: a server that sent one only when
+    // the last was over would pass every check above. Asked of a seed
+    // that sends enough of them at once.
+    const first_trip_weight = weights.transfer_two_trips + weights.read_all_shared_path;
+    if (events_max >= 2_000 and env.swarm.clients_count >= 4 and
+        env.swarm.delay_ticks_max >= 4 and first_trip_weight >= 50)
+    {
+        assert(stats.first_trips_overlap > 0);
+    }
     assert(stats.commits_transfer + stats.commits_native == env.model.commits);
+    // Crons' runs commit too, and log nothing here.
+    assert(env.sm.mutation_committed_us >= env.mutation_last_us);
+    assert(env.sm.mutation_issued_us >= env.sm.mutation_committed_us);
 }
 
 fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
@@ -758,6 +820,7 @@ fn env_init(env: *Env, allocator: std.mem.Allocator, seed: u64) !void {
     env.holders = @splat(.{});
     env.pending = @splat(null);
     env.ticks = 0;
+    env.mutation_last_us = 0;
     env.stats = .{};
     for (&env.clients) |*client| client.* = .{ .state = .connecting, .tag = 0, .sent_tick = 0 };
     for (&env.watchers, 0..) |*watcher, index| watcher.* = .{
@@ -911,6 +974,7 @@ fn tick(env: *Env) void {
     kills_take(env);
     env.io.run_for_ns(constants.tick_ms * std.time.ns_per_ms);
     kills_take(env);
+    env.clock[env.ticks % clock_max] = env.sm.now_us;
     env.ticks += 1;
 }
 
@@ -939,6 +1003,7 @@ fn finish(env: *Env) void {
     } else @panic("mutation turn fuzz: the pipeline did not empty");
     assert(clients_settled(env));
     assert(env.server.mutation_turn == null);
+    assert(env.server.mutation_queue.count == 0);
     assert(env.server.mutation_waiting_head == null);
     for (env.requests) |*request| {
         if (request.tag == 0) continue;
@@ -967,18 +1032,35 @@ fn clients_settled(env: *const Env) bool {
 fn stats_sample(env: *Env) void {
     const server = &env.server;
     var busy: u8 = 0;
-    var slot_waits = false;
-    for (server.pipeline_slots) |*slot| {
+    var first_trips: u8 = 0;
+    var waits = server.mutation_waiting_head != null;
+    for (server.pipeline_slots, 0..) |*slot, index| {
         if (slot.stage != .idle) busy += 1;
-        if (slot.stage == .execute_route_prefetch and slot.sidecar.is_mutation) {
-            if (server.mutation_turn != null) slot_waits = true;
-        }
+        if (!server.mutation_queue.holds(@intCast(index))) continue;
+        if (slot.stage == .route_prefetch_pending) first_trips += 1;
+        if (slot.stage == .execute_route_prefetch) waits = true;
     }
     if (busy == Server.pipeline_slots_max) env.stats.slots_full += 1;
-    if (server.mutation_waiting_head != null or slot_waits) env.stats.turn_waits += 1;
+    if (first_trips > 1) env.stats.first_trips_overlap += 1;
+    if (waits) env.stats.turn_waits += 1;
+}
+
+/// `now_us` is a time the server read from the clock lately.
+fn clock_showed(env: *const Env, now_us: i64) bool {
+    for (env.clock[0..@min(env.ticks, clock_max)]) |reading| {
+        if (reading == now_us) return true;
+    }
+    return false;
 }
 
 fn faults_maybe(env: *Env) void {
+    if (env.prng.chance(env.swarm.clock_step)) {
+        // Back as often as forward, by a second or by up to an hour.
+        const seconds_max: u64 = if (env.prng.boolean()) 3 else 3_600;
+        const seconds: i64 = @intCast(env.prng.range_inclusive(u64, 1, seconds_max));
+        env.time_sim.advance(if (env.prng.boolean()) seconds else -seconds);
+        env.stats.clock_steps += 1;
+    }
     if (env.prng.chance(env.swarm.sidecar_restart)) {
         env.stats.sidecar_restarts += 1;
         sidecar_replace(env);
@@ -1018,14 +1100,32 @@ fn commit_apply(env: *Env, entry: []const u8) void {
     assert(header.completes_op == 0);
     const writes = entry[@sizeOf(EntryHeader)..];
     const operation: App.Operation = @enumFromInt(header.operation);
+    const last_us = env.mutation_last_us;
     switch (operation) {
         .transfer_inventory, .create_order => {
             assert(header.write_count == 2);
             commit_transfer(env, operation, writes);
+            // Its CALLs' time, which the entry holds in seconds.
+            const now_us = request_get(env, write_tag(writes, 4)).?.now_us.?;
+            assert(header.timestamp == @divFloor(now_us, std.time.us_per_s));
+            if (now_us <= last_us) std.debug.panic("mutation turn fuzz: commit {d} is of the " ++
+                "time {d}, and the one before it of {d}", .{ env.model.commits, now_us, last_us });
+            env.mutation_last_us = now_us;
+            if (now_us > env.sm.now_us) env.stats.commits_ahead += 1;
         },
         .cancel_order => {
             assert(header.write_count == 1);
             commit_native(env, writes);
+            const second_us = header.timestamp * std.time.us_per_s;
+            if (second_us + std.time.us_per_s <= last_us + 1) {
+                std.debug.panic("mutation turn fuzz: commit {d}, a native one, is of the " ++
+                    "second {d}, and the one before it of {d} us", .{
+                    env.model.commits,
+                    header.timestamp,
+                    last_us,
+                });
+            }
+            env.mutation_last_us = @max(second_us, last_us + 1);
         },
         else => std.debug.panic(
             "mutation turn fuzz: a commit of {s}, which no request of the fuzzer's makes",
@@ -1272,7 +1372,7 @@ fn request_inject(env: *Env, connection: usize, request: *const Request) void {
             "/products/{s}/transfer-inventory/{s}",
             .{ &source_hex, &target_hex },
         ) catch unreachable, request.body(&body_buffer)),
-        .transfer_two_trips => {
+        .transfer_two_trips, .read_all_shared_path => {
             env.io.inject_post(connection, "/orders", request.body(&body_buffer));
         },
         .read_one => env.io.inject_get(connection, std.fmt.bufPrint(
@@ -1622,7 +1722,11 @@ fn response_check(env: *Env, request: *Request, response: SimIO.HttpResponse) vo
             transfer_response_check(env, request, response.body);
         },
         .native => native_response_check(env, request, response.body),
-        .read_one, .read_all_one_trip, .read_all_two_trips => {
+        .read_one,
+        .read_all_one_trip,
+        .read_all_two_trips,
+        .read_all_shared_path,
+        => {
             read_response_check(env, request, response.body);
             request.state = .answered_unchanged;
             env.stats.reads += 1;
@@ -1709,7 +1813,7 @@ fn read_rows_of(
         rows[0] = .{ .index = request.account, .account = accounts[request.account] };
         return rows[0..1];
     }
-    assert(request.kind == .read_all_one_trip or request.kind == .read_all_two_trips);
+    assert(!request.kind.mutation());
     for (0..env.model.accounts_count) |index| {
         rows[index] = .{ .index = @intCast(index), .account = accounts[index] };
     }
@@ -1839,8 +1943,9 @@ const Call = struct {
     assignment: u64,
     request_id: u64,
     function: Function,
-    /// The visitor the operation's context names.
+    /// The visitor and the time the operation's context names.
     visitor: u128,
+    now_us: i64,
     args: []const u8,
 
     const Function = enum { handle_render, route_prefetch, submitted_prefetch };
@@ -1860,6 +1965,7 @@ fn call_answer(env: *Env, slot_index: u8, assignment: u64) void {
         .request_id = taken.request_id,
         .function = std.meta.stringToEnum(Call.Function, taken.name).?,
         .visitor = context.visitor,
+        .now_us = context.now_us,
         .args = taken.args[protocol.operation_context_size..],
     };
     switch (call.function) {
@@ -1915,10 +2021,18 @@ fn handle_render_answer(env: *Env, call: Call) void {
     }
 }
 
+/// Every CALL of a request carries the time its first did.
+fn request_time_check(request: *Request, call: Call) void {
+    assert(call.now_us > 0);
+    if (request.now_us) |now_us| assert(call.now_us == now_us);
+    request.now_us = call.now_us;
+}
+
 /// A transfer's handle, from the rows its CALL carried.
 fn transfer_answer(env: *Env, call: Call, seen: HandleRender) void {
     const request = request_of_body(env, seen.body);
     assert(request.kind.transfer());
+    request_time_check(request, call);
     if (seen.routed) {
         assert(seen.operation == .transfer_inventory);
         assert(request.kind == .transfer_one_trip);
@@ -1979,11 +2093,19 @@ fn read_answer(env: *Env, call: Call, seen: HandleRender) void {
         .list_products => assert(!seen.routed),
         else => unreachable,
     }
+    if (seen.operation == .list_products and seen.body.len > 0) {
+        // Its path was a mutation's: the time it was given as one.
+        const request = request_of_body(env, seen.body);
+        assert(request.kind == .read_all_shared_path);
+        request_time_check(request, call);
+    } else {
+        assert(clock_showed(env, call.now_us));
+    }
     if (seen.operation == .page_load_dashboard) {
         if (env.prng.chance(env.swarm.reroute)) {
             env.stats.reroutes += 1;
             var encoder: Encoder = .{ .buffer = env.answer };
-            route_read_encode(&encoder);
+            route_read_encode(&encoder, "");
             return result_write(env, call, .rerouted, encoder.written());
         }
     }
@@ -2023,9 +2145,9 @@ fn cron_answer(env: *Env, call: Call, seen: HandleRender) void {
 
 /// route_prefetch args after the operation's context:
 ///   [method u8][path_len u16][path][body_len u16][body]
-/// A two-trip transfer's (`POST /orders`) or a two-trip read of every
-/// account's (`accounts_path`): neither has queries the server can
-/// run.
+/// A two-trip transfer's (`POST /orders`), or a two-trip read of every
+/// account's (`accounts_path`, or a transfer's path and body): none has
+/// queries the server can run.
 fn route_prefetch_answer(env: *Env, call: Call) void {
     const path_len = std.mem.readInt(u16, call.args[1..3], .big);
     const path = call.args[3..][0..path_len];
@@ -2034,7 +2156,10 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
     const read = std.mem.eql(u8, path, accounts_path);
     if (read) {
         assert(body_len == 0);
+        assert(clock_showed(env, call.now_us));
     } else {
+        // Its time was taken before this, the first of its CALLs.
+        request_time_check(request_of_body(env, body), call);
         assert(std.mem.eql(u8, path, "/orders"));
     }
     if (env.prng.chance(env.swarm.handle_fails)) {
@@ -2043,11 +2168,14 @@ fn route_prefetch_answer(env: *Env, call: Call) void {
     }
     var encoder: Encoder = .{ .buffer = env.answer };
     if (read) {
-        route_read_encode(&encoder);
+        route_read_encode(&encoder, "");
     } else {
         const request = request_of_body(env, body);
-        assert(request.kind == .transfer_two_trips);
-        route_transfer_encode(&encoder, request);
+        switch (request.kind) {
+            .transfer_two_trips => route_transfer_encode(&encoder, request),
+            .read_all_shared_path => route_read_encode(&encoder, body),
+            else => unreachable,
+        }
     }
     result_write(env, call, .success, encoder.written());
 }
@@ -2159,12 +2287,14 @@ fn route_transfer_encode(encoder: *Encoder, request: *const Request) void {
 
 /// A read of every account on two trips: `list_products`, as the
 /// example's `route` and `prefetch` answer `?q=a`. The route result of
-/// `accounts_path`, and of a dashboard's one trip rerouted.
-fn route_read_encode(encoder: *Encoder) void {
+/// `accounts_path`, of a dashboard's one trip rerouted, and of a read on
+/// a transfer's path, which carries on that request's body.
+fn route_read_encode(encoder: *Encoder, body: []const u8) void {
     encoder.int(u16, @intFromEnum(App.Operation.list_products));
     @memset(encoder.buffer[encoder.len..][0..16], 0);
     encoder.len += 16;
-    encoder.int(u16, 0);
+    encoder.int(u16, @intCast(body.len));
+    encoder.bytes(body);
     encoder.int(u8, 1);
     encoder.int(u8, @intFromEnum(protocol.QueryMode.query_all));
     encoder.int(u16, accounts_sql.len);

@@ -547,7 +547,7 @@ it carries the swap's own `data-preserve-attr="open"`.
 `request_deadline_ms` (10 s): the most a request waits before its
 last CALL is sent, through every wait there is: for a slot, for a
 sidecar's handshake, and for the mutation turn, before the first CALL
-and after it (the second has no bound today). Past it the answer is
+and after it. Past it the answer is
 the failure notice, nothing applied. The engine's 30 seconds to the
 start of a response is a waiting policy set beside that, the two CALLs
 of 5 s and the kernel's limits, not a proof: a response that began is

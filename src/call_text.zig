@@ -43,7 +43,8 @@ const stdx = @import("stdx");
 /// The version of the text's shape, its first field. A file of another
 /// is refused: a field read another way would be a CALL not meant.
 /// Version 2 is `context.dispatch`, the order of dispatch (protocol 20).
-pub const format_version = 2;
+/// Version 3 is `context.time_us`, where 2 had `time_ms` (protocol 26).
+pub const format_version = 3;
 
 /// The most bytes of a CALL's text read, and of one written.
 ///
@@ -279,16 +280,16 @@ pub fn CallTextType(comptime Project: type) type {
             try rows_check(arena, call, diagnostic);
         }
 
-        /// The most milliseconds a time can be: the SDK reads it as a
+        /// The most microseconds a time can be: the SDK reads it as a
         /// JavaScript number, exact to 2^53, and refuses a CALL past it
         /// (`operationContextRead` in `answer.ts`).
-        const time_ms_max: i64 = 1 << 53;
+        const time_us_max: i64 = 1 << 53;
 
         fn context_check(arena: std.mem.Allocator, call: *const Call, d: *Diagnostic) Error!void {
             const context = &call.context;
-            if (context.now_ms <= 0 or context.now_ms > time_ms_max) {
-                return refuse(arena, d, "context.time_ms: {d}: a time is 1 to 2^53 milliseconds " ++
-                    "since 1970 (the most the handlers read exactly)", .{context.now_ms});
+            if (context.now_us <= 0 or context.now_us > time_us_max) {
+                return refuse(arena, d, "context.time_us: {d}: a time is 1 to 2^53 microseconds " ++
+                    "since 1970 (the most the handlers read exactly)", .{context.now_us});
             }
             if (context.visitor == 0 and context.user != 0) {
                 return refuse(arena, d, "context.user: a user with no visitor: who is signed " ++
@@ -1074,11 +1075,11 @@ pub fn CallTextType(comptime Project: type) type {
                 "seed",
                 "dispatch",
             }, &.{
-                "time_ms",
+                "time_us",
                 "time",
             });
-            const time_ms: ?i64 = if (object.get("time_ms")) |time_ms|
-                try integer_of(arena, d, i64, time_ms, "context.time_ms")
+            const time_us: ?i64 = if (object.get("time_us")) |time_us|
+                try integer_of(arena, d, i64, time_us, "context.time_us")
             else
                 null;
             const time: ?i64 = if (object.get("time")) |time_value| time: {
@@ -1087,17 +1088,20 @@ pub fn CallTextType(comptime Project: type) type {
                     "\"{s}\": a time is written 2026-12-12T07:29:47.123Z (UTC, to the " ++
                     "millisecond)", .{time_text});
             } else null;
-            if (time_ms == null and time == null) {
-                return refuse(arena, d, "context.time_ms: missing (or context.time)", .{});
+            if (time_us == null and time == null) {
+                return refuse(arena, d, "context.time_us: missing (or context.time)", .{});
             }
-            if (time_ms != null and time != null and time_ms.? != time.?) {
-                return refuse(arena, d, "context.time: says {d} ms and context.time_ms {d}: " ++
-                    "give one, or both alike", .{ time.?, time_ms.? });
+            // `time` is to the millisecond: the one `time_us` is in.
+            if (time_us != null and time != null and
+                @divFloor(time_us.?, std.time.us_per_ms) != time.?)
+            {
+                return refuse(arena, d, "context.time: says {d} ms and context.time_us {d} us: " ++
+                    "give one, or both alike", .{ time.?, time_us.? });
             }
             var seed: handler_random.Seed = undefined;
             try hex_fixed(arena, d, &seed, object.get("seed").?, "context.seed");
             return .{
-                .now_ms = time_ms orelse time.?,
+                .now_us = time_us orelse time.? * std.time.us_per_ms,
                 .visitor = try id_or_null_of(arena, d, object.get("visitor").?, "context.visitor"),
                 .user = try id_or_null_of(arena, d, object.get("user").?, "context.user"),
                 .seed = seed,
@@ -1530,10 +1534,11 @@ pub fn CallTextType(comptime Project: type) type {
         }
 
         fn context_write(w: anytype, context: *const protocol.OperationContext) !void {
-            try w.print("  \"context\": {{\n    \"time_ms\": {d},\n", .{context.now_ms});
-            if (time_readable(context.now_ms)) {
+            try w.print("  \"context\": {{\n    \"time_us\": {d},\n", .{context.now_us});
+            const time_ms = @divFloor(context.now_us, std.time.us_per_ms);
+            if (time_readable(time_ms)) {
                 try w.writeAll("    \"time\": \"");
-                try failures_command.time_write(w, context.now_ms);
+                try failures_command.time_write(w, time_ms);
                 try w.writeAll("\",\n");
             }
             try w.writeAll("    \"visitor\": ");
@@ -1824,7 +1829,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .kind = .handle_render,
         .request_id = 42,
         .context = .{
-            .now_ms = 1_765_000_000_123,
+            .now_us = 1_765_000_000_123_456,
             .visitor = test_visitor,
             .user = 9,
             .seed = test_seed,
@@ -1848,7 +1853,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .kind = .handle_render,
         .request_id = 7,
         .context = .{
-            .now_ms = 1,
+            .now_us = 1_001,
             .visitor = 1,
             .user = 0,
             .seed = test_seed,
@@ -1867,7 +1872,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .kind = .handle_render,
         .request_id = std.math.maxInt(u64),
         .context = .{
-            .now_ms = 1 << 53,
+            .now_us = 1 << 53,
             .visitor = 0,
             .user = 0,
             .seed = test_seed,
@@ -1883,7 +1888,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .kind = .submitted_prefetch,
         .request_id = 1,
         .context = .{
-            .now_ms = 1_765_000_000_000,
+            .now_us = 1_765_000_000_000_000,
             .visitor = 0,
             .user = 0,
             .seed = test_seed,
@@ -1906,7 +1911,7 @@ fn test_calls(arena: std.mem.Allocator) ![]const TestText.Call {
         .kind = .route_prefetch,
         .request_id = 3,
         .context = .{
-            .now_ms = 1_765_000_000_000,
+            .now_us = 1_765_000_000_000_000,
             .visitor = test_visitor,
             .user = 0,
             .seed = test_seed,
@@ -1961,7 +1966,7 @@ test "call text: the text names its fields in a developer's terms" {
         "\"kind\": \"handle_render\"",
         "\"operation\": \"get_thing\"",
         "\"id\": \"0000000000000000000000000000feed\"",
-        "\"time_ms\": 1765000000123",
+        "\"time_us\": 1765000000123456",
         "\"time\": \"2025-12-06T05:46:40.123Z\"",
         "\"user\": \"00000000000000000000000000000009\"",
         "\"method\": \"GET\"",
@@ -2009,7 +2014,7 @@ test "call text: an edited text is encoded as edited" {
     var diagnostic: Diagnostic = .{};
     const text =
         \\{
-        \\  "tiger_web_call": 2,
+        \\  "tiger_web_call": 3,
         \\  "kind": "handle_render",
         \\  "operation": "list_things",
         \\  "id": "00000000000000000000000000000000",
@@ -2030,7 +2035,7 @@ test "call text: an edited text is encoded as edited" {
     const call = try TestText.call_decode(arena, frame[0..len], &diagnostic);
     try testing.expectEqual(@as(u64, 1), call.request_id);
     try testing.expectEqual(http.Dispatch{ .page = 0xff, .order = 2 }, call.context.dispatch);
-    try testing.expectEqual(@as(i64, 1_797_060_587_123), call.context.now_ms);
+    try testing.expectEqual(@as(i64, 1_797_060_587_123_000), call.context.now_us);
     try testing.expectEqualStrings("{\"name\":\"edited\",\"n\":[1,2]}", call.body);
     try testing.expectEqual(@as(usize, 2), call.rows[0].rows.len);
     try testing.expectEqual(@as(f64, 2), call.rows[1].rows[0][0].float);
@@ -2071,7 +2076,7 @@ test "call text: what is not a CALL is refused, naming the field" {
             "\"kind\": \"submitted_prefetch\"",
             "route: not a field",
         },
-        .{ "\"tiger_web_call\": 2", "\"tiger_web_call\": 1", "tiger_web_call:" },
+        .{ "\"tiger_web_call\": 3", "\"tiger_web_call\": 1", "tiger_web_call:" },
         .{ "\"request_id\": 7", "\"request_id\": 7, \"extra\": 1", "extra: not a field" },
         .{ "\"request_id\": 7", "\"request_id\": -7", "request_id: -7" },
         .{
@@ -2081,14 +2086,14 @@ test "call text: what is not a CALL is refused, naming the field" {
         },
         .{ "\"user\": null", "\"user\": null, \"who\": 1", "context.who: not a field" },
         .{
-            "\"time_ms\": 1,\n    \"time\": \"1970-01-01T00:00:00.001Z\",",
-            "\"time_ms\": 0,",
-            "context.time_ms: 0",
+            "\"time_us\": 1001,\n    \"time\": \"1970-01-01T00:00:00.001Z\",",
+            "\"time_us\": 0,",
+            "context.time_us: 0",
         },
         .{
             "\"time\": \"1970-01-01T00:00:00.001Z\"",
             "\"time\": \"1970-01-01T00:00:00.002Z\"",
-            "context.time: says 2 ms and context.time_ms 1",
+            "context.time: says 2 ms and context.time_us 1001 us",
         },
         .{
             "\"time\": \"1970-01-01T00:00:00.001Z\"",

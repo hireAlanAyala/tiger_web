@@ -15,11 +15,11 @@ const handler_random = @import("handler_random.zig");
 /// Three fields, deliberately small:
 /// - identity: who is asking: the visitor and user of the request's cookie,
 ///   resolved once per request (`docs/internal/decision-sessions.md`)
-/// - now: the operation's time, in seconds since the epoch: the server's
-///   wall clock when the operation took its pipeline slot, the same in
-///   every phase (`PipelineSlot.now_ms`, in milliseconds, which a
-///   sidecar's handlers are given). Stable within an operation, not an
-///   ordering between operations: the wall clock may step back.
+/// - now: the operation's time, in seconds since the epoch, the same in
+///   every phase (`PipelineSlot.now_us`, rounded down; a sidecar's
+///   handlers are given it in milliseconds and in microseconds). A
+///   mutation's is never before the last mutation's; a read's is the
+///   server's wall clock, which may step back.
 /// - random: the operation's randomness, `random.id(name)`,
 ///   `random.int(name, n)` and `random.bytes(name, buffer)`: values
 ///   drawn by name from the operation's seed, the one its CALLs carry

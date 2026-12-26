@@ -188,7 +188,7 @@ pub const SubmittedSeen = struct {
 /// A cron's handle_render CALL as the simulated sidecar received it.
 pub const CronSeen = struct {
     operation: App.Operation,
-    now_ms: i64,
+    now_us: i64,
     /// The run's seed: an operation of its own.
     seed: [32]u8,
     slot: u8,
@@ -531,7 +531,7 @@ pub const SimSidecar = struct {
     pub const CallTime = struct {
         function: Function,
         slot: u8,
-        now_ms: i64,
+        now_us: i64,
         visitor: u128,
         user: u128,
         /// The operation's seed (`handler_random.zig`).
@@ -812,7 +812,7 @@ pub const SimSidecar = struct {
         // Every CALL the sidecar runs is an operation's, and starts with
         // its context: its time, and who is asking.
         const context = protocol.operation_context_read(call.args).?;
-        const now_ms = context.now_ms;
+        const now_us = context.now_us;
         // Pair: the server takes a seed with every operation's slot;
         // the reader refuses a seed of zeros.
         assert(!std.mem.allEqual(u8, &context.seed, 0));
@@ -856,7 +856,7 @@ pub const SimSidecar = struct {
             self.call_times[self.call_times_count] = .{
                 .function = function,
                 .slot = slot_idx,
-                .now_ms = now_ms,
+                .now_us = now_us,
                 .visitor = context.visitor,
                 .user = context.user,
                 .seed = context.seed,
@@ -1080,7 +1080,7 @@ pub const SimSidecar = struct {
         const rows = handle_render_rows(args);
         var seen: CronSeen = .{
             .operation = @enumFromInt(std.mem.readInt(protocol.OperationValue, args[0..2], .big)),
-            .now_ms = context.now_ms,
+            .now_us = context.now_us,
             .seed = context.seed,
             .slot = slot_idx,
             .id = std.mem.readInt(u128, args[2..18], .little),
@@ -1756,8 +1756,9 @@ pub const TestHarness = struct {
     failure_development: failure_page.Development,
 
     /// A worker process is killed after each run that did not end
-    /// cleanly (`kills_take`): a test of several has several.
-    const killed_max = 32;
+    /// cleanly (`kills_take`), and a request process after each answer
+    /// refused: a test of several has several.
+    const killed_max = 64;
     const worker_calls_max = 64;
     const worker_slots = @import("framework/constants.zig").in_flight_workers_max;
 
@@ -2560,6 +2561,35 @@ pub const TestHarness = struct {
     }
 
     /// One tick of everything.
+    /// `tick_all`, with handles that take longer than routes: a CALL of
+    /// rows is answered in its third tick, and not while another
+    /// mutation's first CALL is out. With more clients sending two-trip
+    /// writes than there are slots, one of them is in a slot whenever
+    /// another commits: the mutations' queue never empties by itself.
+    /// `handle_ticks`: how long each slot's has been out, kept by the
+    /// caller from one tick to the next.
+    pub fn tick_handles_slow(
+        h: *TestHarness,
+        handle_ticks: *[Server.pipeline_slots_max]u32,
+    ) void {
+        h.tick_server();
+        var first_out = false;
+        for (h.server.pipeline_slots) |*slot| {
+            if (slot.stage == .route_prefetch_pending) first_out = true;
+        }
+        for (h.server.pipeline_slots, handle_ticks, 0..) |*slot, *ticks, index| {
+            ticks.* = if (slot.stage == .handle_pending) ticks.* + 1 else 0;
+            // Passed over by the sidecar, or no longer.
+            const held = slot.stage == .handle_pending and (ticks.* < 3 or first_out);
+            const header = &h.server.shm_bus.region.?.slots[index].header;
+            h.sidecar.holders[index].seen = if (held)
+                @atomicLoad(u64, &header.assignment, .seq_cst)
+            else
+                0;
+        }
+        h.sidecar.tick();
+    }
+
     pub fn tick_all(h: *TestHarness) void {
         assert(h.server.stop == null);
         h.server.tick();

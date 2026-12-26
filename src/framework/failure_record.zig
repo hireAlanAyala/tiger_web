@@ -373,8 +373,9 @@ pub const SlotHeader = extern struct {
     handlers_fingerprint: u128 = 0,
     /// The record's number: the newest has the highest.
     sequence: u64 = 0,
-    /// The operation's time (`PipelineSlot.now_ms`), in milliseconds
-    /// since the Unix epoch.
+    /// The operation's time (`PipelineSlot.now_us`), in milliseconds
+    /// since the Unix epoch, rounded down: for a person to find it by. A
+    /// kept CALL holds the exact one, and replay gives the handlers that.
     time_ms: i64 = 0,
     /// The log entry that holds what was applied when the writes were
     /// saved and the page not shown; 0 when nothing was applied, or

@@ -148,6 +148,7 @@ comptime {
     _ = @import("framework/cross_site.zig");
     _ = @import("framework/live.zig");
     _ = @import("framework/server_streams.zig");
+    _ = @import("framework/server_mutations.zig");
     _ = @import("framework/failure_record.zig");
     _ = @import("framework/json_validate.zig");
     _ = @import("framework/server_failures.zig");
@@ -270,6 +271,7 @@ const excluded_files = [_][]const u8{
     "src/sim_sidecar_lifecycle.zig",
     "src/sim_sidecar_native.zig",
     "src/sim_sidecar_random.zig",
+    "src/sim_sidecar_mutation_time.zig",
     "src/sim_sidecar_round_trips.zig",
     "src/sim_sidecar_sessions.zig",
     "src/sim_sidecar_sql_values.zig",

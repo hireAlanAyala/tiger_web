@@ -102,7 +102,7 @@ const registry: SidecarRegistry = {
 function callFrame(requestId: bigint, operation: string, body: string): Uint8Array {
   const bodyBytes = encoder.encode(body);
   const args = Buffer.alloc(operation_context_size + 2 + 16 + 2 + 2 + 2 + bodyBytes.length + 1);
-  args.writeBigUInt64BE(1_765_000_000_123n, 0);
+  args.writeBigUInt64BE(1_765_000_000_123_456n, 0);
   args[8] = 0xab; // a visitor: a request has one
   args.fill(0x5e, 40, 72); // the seed
   let pos = operation_context_size;
@@ -184,7 +184,7 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
   const body = "{\"worker\":\"send_note\",\"ended\":\"no_answer\",\"data\":{}}";
   const bodyBytes = encoder.encode(body);
   const args = Buffer.alloc(operation_context_size + 2 + 16 + 2 + bodyBytes.length);
-  args.writeBigUInt64BE(1_765_000_000_123n, 0);
+  args.writeBigUInt64BE(1_765_000_000_123_456n, 0);
   args.fill(0x5e, 40, 72); // the seed; no visitor, no user
   let pos = operation_context_size;
   pos = args.writeUInt16BE(OperationValues.note_failed, pos);

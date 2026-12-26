@@ -267,7 +267,7 @@ const clock_item_source =
     \\  const clock = ctx.prefetched.clock as { now: number };
     \\  const due = (ctx.prefetched.due as { name: string }[]).map((item) => item.name);
     \\  const order = ctx.dispatch ? `${ctx.dispatch.page}/${ctx.dispatch.order}` : "none";
-    \\  const times = `prefetch=${clock.now} render=${ctx.now}`;
+    \\  const times = `prefetch=${clock.now} render=${ctx.now} us=${ctx.now_us}`;
     \\  page.html(`<p>${times} due=${due.join(",")} dispatch=${order}</p>`);
     \\}
     \\
@@ -285,7 +285,7 @@ const clock_back_source =
     \\// match GET /clock-back
     \\export function route(req: RouteRequest): RouteResult | null {
     \\  const order = req.dispatch ? req.dispatch.order : 0;
-    \\  return { id: "0".repeat(32), data: { at: req.now, order } };
+    \\  return { id: "0".repeat(32), data: { at: req.now, at_us: req.now_us, order } };
     \\}
     \\
     \\// [prefetch] .clock_back
@@ -303,7 +303,8 @@ const clock_back_source =
     \\  const back = ctx.prefetched.back as { before: number };
     \\  const order = ctx.dispatch ? `${ctx.dispatch.page}/${ctx.dispatch.order}` : "none";
     \\  const times = `route=${ctx.data.at} before=${back.before} render=${ctx.now}`;
-    \\  page.html(`<p>${times} routed=${ctx.data.order} dispatch=${order}</p>`);
+    \\  const exact = `route_us=${ctx.data.at_us} render_us=${ctx.now_us}`;
+    \\  page.html(`<p>${times} ${exact} routed=${ctx.data.order} dispatch=${order}</p>`);
     \\}
     \\
 ;
@@ -1894,6 +1895,9 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
     try std.testing.expectEqual(prefetch_ms, try number_after(clock.body, "render="));
     try expect_time_near(prefetch_ms, before_ms, after_ms);
     try std.testing.expect(std.mem.indexOf(u8, clock.body, "due=1000 dispatch=none<") != null);
+    // The exact time: the same one, of which `now` is the milliseconds.
+    const clock_us = try number_after(clock.body, "us=");
+    try std.testing.expectEqual(prefetch_ms, @divFloor(clock_us, std.time.us_per_ms));
 
     const written = try dev.request(.GET, "/find?q=clock-", null);
     try written.expect_ok();
@@ -1916,6 +1920,9 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
     try std.testing.expectEqual(route_ms, try number_after(back.body, "render="));
     try std.testing.expectEqual(route_ms - 86_400_000, try number_after(back.body, "before="));
     try expect_time_near(route_ms, before_back_ms, after_back_ms);
+    const route_us = try number_after(back.body, "route_us=");
+    try std.testing.expectEqual(route_us, try number_after(back.body, "render_us="));
+    try std.testing.expectEqual(route_ms, @divFloor(route_us, std.time.us_per_ms));
     try std.testing.expect(std.mem.indexOf(u8, back.body, "routed=0 dispatch=none<") != null);
 
     // A call from a page: its order of dispatch reaches every phase, on
@@ -1929,6 +1936,8 @@ test "scaffolded project: every phase is given the operation's time, and a prefe
         &stated,
     );
     try clock_called.expect_ok();
+    // A later write, a later time, whatever the milliseconds say.
+    try std.testing.expect(try number_after(clock_called.body, "us=") > clock_us);
     const clock_expected = "dispatch=" ++ page_hex ++ "/42<";
     try std.testing.expect(std.mem.indexOf(u8, clock_called.body, clock_expected) != null);
     const back_called = try dev.request_headers(.GET, "/clock-back", null, &stated);

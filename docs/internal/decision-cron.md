@@ -171,10 +171,10 @@ reviews changed:
   which "at least the interval apart" allows. Ticks wrap (`u32`); the
   schedule compares only ticks elapsed between calls, far below half
   the range.
-- **The run's time is not clamped.** A run's `now` is the operation's
-  time like any other's (`decision-operation-time.md`): stable within
-  the run, not an ordering. Two runs' times need not increase if the
-  machine's clock is set back.
+- **The run's time** is the operation's like any other's
+  (`decision-operation-time.md`): a run that writes has a `now_us` after
+  every mutation's before it, and one that only reads has the clock's,
+  which can be earlier than the last run's if the clock was set back.
 
 ## Deferred
 

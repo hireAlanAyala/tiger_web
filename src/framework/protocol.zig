@@ -635,7 +635,11 @@ pub const CallTag = enum(u8) {
 /// under `cancel = g` alone, and the run finished with `done = g`,
 /// stored last, with a RESULT or with nothing. The sequence numbers
 /// (`server_seq`, `sidecar_seq`) are gone.
-pub const protocol_version: u16 = 25;
+/// Version 26 is the operation's time in microseconds: the context's
+/// first eight bytes, milliseconds before (`now_us`,
+/// `operation_context_size`, still 92). The SDK gives a handler both:
+/// `now`, whole milliseconds rounded down, and `now_us`.
+pub const protocol_version: u16 = 26;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -1146,21 +1150,24 @@ pub fn build_call(buf: []u8, request_id: u64, function_name: []const u8, args: [
 /// whether it takes one round trip or two and however long it waits
 /// for the mutation turn:
 ///
-///   [now_ms: u64 BE][visitor: u128 LE][user: u128 LE][seed: 32]
+///   [now_us: u64 BE][visitor: u128 LE][user: u128 LE][seed: 32]
 ///   [dispatch_page: u128 LE][dispatch_order: u32 BE]
 ///
-/// `now_ms`, the operation's time: what the handler's phases are given
-/// as `now`, milliseconds since the Unix epoch, as `Date.now()` returns
-/// them, taken from the server's clock when the operation took its
-/// pipeline slot (`PipelineSlot.now_ms` in `server.zig`). Eight bytes,
-/// unsigned: the wall clock of a running server is past the epoch, and
-/// a u64 of milliseconds says any time it can. The SDK reads it as a
-/// number, exact to 2^53 ms (the year 287,396), and refuses a CALL
-/// whose time is past that, or zero. It is not an ordering. The wall
-/// clock may step back between two operations (an administrator, NTP),
-/// and the time is what the clock said, not clamped to the last one: a
-/// clamped clock is still wrong after a bad jump is corrected. Only
-/// what is true is asserted: it is positive, and fits the wire type.
+/// `now_us`, the operation's time, in microseconds since the Unix
+/// epoch, taken when the operation took its pipeline slot
+/// (`PipelineSlot.now_us` in `server.zig`). The handler's phases are
+/// given it as `now_us`, and as `now`, `now_us / 1000` rounded down:
+/// milliseconds, as `Date.now()` returns them. Eight bytes, unsigned:
+/// the wall clock of a running server is past the epoch, and a u64 of
+/// microseconds says any time it can. The SDK reads it as a number,
+/// exact to 2^53 us (the year 2255), and refuses a CALL whose time is
+/// past that, or zero. A mutation's is after every other mutation's that
+/// was given one before it, and mutations commit in that order
+/// (`StateMachine.mutation_issue`); that is why the unit is a
+/// microsecond, a count a write can move on by one of without leaving
+/// the clock behind. A read's is what the clock said, and the wall clock
+/// may step back between two (an administrator, NTP). What is asserted
+/// here is true of both: it is positive, and fits the wire type.
 ///
 /// `visitor` and `user`, who is asking: the ids the request's cookie
 /// holds, resolved by the server once per request
@@ -1209,7 +1216,7 @@ pub const operation_context_size = 8 + 16 + 16 + handler_random.seed_size + 16 +
 /// What the operation's context says. Named fields: the two ids are
 /// integers a caller could swap.
 pub const OperationContext = struct {
-    now_ms: i64,
+    now_us: i64,
     visitor: u128,
     user: u128,
     seed: handler_random.Seed,
@@ -1224,14 +1231,14 @@ comptime {
 /// Write the operation's context at the start of a CALL's args.
 /// Returns the bytes written.
 pub fn operation_context_write(buf: []u8, context: *const OperationContext) usize {
-    assert(context.now_ms > 0);
+    assert(context.now_us > 0);
     assert(buf.len >= operation_context_size);
     // A user only with a visitor: who is signed in is on some browser.
     if (context.visitor == 0) assert(context.user == 0);
     assert(context.dispatch.valid());
     // An order of dispatch only with a browser: a call is a page's.
     if (context.visitor == 0) assert(context.dispatch.page == 0);
-    std.mem.writeInt(u64, buf[0..8], @intCast(context.now_ms), .big);
+    std.mem.writeInt(u64, buf[0..8], @intCast(context.now_us), .big);
     std.mem.writeInt(u128, buf[8..24], context.visitor, .little);
     std.mem.writeInt(u128, buf[24..40], context.user, .little);
     buf[40..72].* = context.seed;
@@ -1248,11 +1255,11 @@ pub fn operation_context_write(buf: []u8, context: *const OperationContext) usiz
 /// dispatch with no visitor.
 pub fn operation_context_read(args: []const u8) ?OperationContext {
     if (args.len < operation_context_size) return null;
-    const now_ms = std.mem.readInt(u64, args[0..8], .big);
-    if (now_ms == 0) return null;
-    if (now_ms > std.math.maxInt(i64)) return null;
+    const now_us = std.mem.readInt(u64, args[0..8], .big);
+    if (now_us == 0) return null;
+    if (now_us > std.math.maxInt(i64)) return null;
     const context: OperationContext = .{
-        .now_ms = @intCast(now_ms),
+        .now_us = @intCast(now_us),
         .visitor = std.mem.readInt(u128, args[8..24], .little),
         .user = std.mem.readInt(u128, args[24..40], .little),
         .seed = args[40..72].*,
@@ -1271,9 +1278,9 @@ pub fn operation_context_read(args: []const u8) ?OperationContext {
 test "operation context: written and read back; what is not one is refused" {
     var buf: [operation_context_size]u8 = undefined;
     const seed: handler_random.Seed = .{0x5e} ** handler_random.seed_size;
-    for ([_]i64{ 1, 1_765_000_000_123, std.math.maxInt(i64) }) |now_ms| {
+    for ([_]i64{ 1, 1_765_000_000_123, std.math.maxInt(i64) }) |now_us| {
         const context: OperationContext = .{
-            .now_ms = now_ms,
+            .now_us = now_us,
             .visitor = 9,
             .user = 0,
             .seed = seed,
@@ -1285,7 +1292,7 @@ test "operation context: written and read back; what is not one is refused" {
     // A submitted operation or a cron's run: no visitor, no user, and
     // a seed of its own.
     const none: OperationContext = .{
-        .now_ms = 5,
+        .now_us = 5,
         .visitor = 0,
         .user = 0,
         .seed = seed,
@@ -1299,7 +1306,7 @@ test "operation context: written and read back; what is not one is refused" {
     var seed_counting: handler_random.Seed = undefined;
     for (&seed_counting, 0..) |*byte, index| byte.* = @intCast(index + 0x40);
     _ = operation_context_write(&buf, &.{
-        .now_ms = 0x0102_0304_0506_0708,
+        .now_us = 0x0102_0304_0506_0708,
         .visitor = 0x11,
         .user = 0x22,
         .seed = seed_counting,
@@ -2304,7 +2311,7 @@ test "submitted_prefetch args: the layout, the context read back, the most" {
     const body = "{\"worker\":\"charge\",\"ended\":\"threw\",\"data\":{}}";
     const args_len = sidecar_dispatch.build_submitted_prefetch_args(&buffer, &.{
         .context = .{
-            .now_ms = 1_765_000_000_123,
+            .now_us = 1_765_000_000_123,
             .visitor = 0,
             .user = 0,
             .seed = seed,
@@ -2318,7 +2325,7 @@ test "submitted_prefetch args: the layout, the context read back, the most" {
     try std.testing.expectEqual(args_len_expected, args_len);
 
     const context = operation_context_read(&buffer).?;
-    try std.testing.expectEqual(@as(i64, 1_765_000_000_123), context.now_ms);
+    try std.testing.expectEqual(@as(i64, 1_765_000_000_123), context.now_us);
     try std.testing.expectEqual(@as(u128, 0), context.visitor);
     try std.testing.expectEqual(@as(u128, 0), context.user);
     var pos: usize = operation_context_size;
@@ -2341,7 +2348,7 @@ test "submitted_prefetch args: the layout, the context read back, the most" {
     const body_longest: [body_max]u8 = .{'a'} ** body_max;
     const longest_len = sidecar_dispatch.build_submitted_prefetch_args(&buffer, &.{
         .context = .{
-            .now_ms = 1,
+            .now_us = 1,
             .visitor = 0,
             .user = 0,
             .seed = seed,

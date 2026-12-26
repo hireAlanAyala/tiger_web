@@ -44,7 +44,7 @@ visitor.
   the old format: the server mints a visitor (`resolve_identity`) with
   user 0, and the response sets its cookie.
 - **Every CALL says who is asking.** Its args begin with the operation
-  context, 40 bytes: `[now_ms u64 BE][visitor 16 LE][user 16 LE]`
+  context, 40 bytes: `[time u64 BE][visitor 16 LE][user 16 LE]`
   (`protocol.operation_context_size`, protocol 11; since protocol 13
   the operation's random seed follows, 72 bytes,
   `decision-handler-random.md`). A worker's
@@ -129,15 +129,20 @@ it keeps the visitor, which outlives any session.
   before its log entry (`StateMachine.revoke_write`); a handle whose
   transaction fails revokes nobody. A revoke with no writes still opens
   the transaction and has its log entry. The same statement pair
-  deletes every cutoff older than the entry's timestamp minus 30 days
+  deletes every cutoff older than 30 days before the entry's timestamp
+  or the cutoff it records, whichever is earlier
   (`revocations.prune_below_ms`): no cookie that old is valid anyway.
+  Each of the two can be ahead of the clock on its own, and a replay
+  has both.
   The table holds at most the users revoked in the last 30 days.
-- **The cutoff** (`Revocations.cutoff`) is the operation's time, raised
+- **The cutoff** (`Revocations.cutoff`) is the server's clock at the
+  commit (not the operation's time, which can be ahead of it:
+  `decision-operation-time.md`; a cookie is judged by the clock), raised
   to the newest stamp this process gave and to the newest cutoff known.
   Cutoffs only grow; a revoke after the clock stepped back still covers
   every cookie the server stamped before it.
 - **A sign-in's stamp** (`Revocations.stamp`, after the commit) is the
-  operation's time, raised to one past the newest cutoff known, so a
+  server's clock, too, raised to one past the newest cutoff known, so a
   revoke-and-sign-in's own cookie, or any sign-in after the clock
   stepped back, is never at or before a cutoff.
 - **The log**: the entry's header has a `revoke` byte, and the body

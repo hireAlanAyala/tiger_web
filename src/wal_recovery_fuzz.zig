@@ -27,6 +27,11 @@
 //!   counts as done unless its terminal entry is in the log;
 //! - a committed worker transaction whose entry the log lacks is
 //!   reported (the marker's entry is missing, or the numbering jumps);
+//! - the time the next mutation is held to be after
+//!   (`Wal.mutation_timestamp_s`) is the latest of the mutations' entries
+//!   the log holds: none it set aside, none it lost, and not the time of
+//!   an entry of no transaction, which is the clock's and may be ahead
+//!   of them. The clock is stepped either way throughout;
 //! - files of one history are never refused, and a log of another
 //!   database always is, as is one holding an entry of a kind its
 //!   format version does not have (it is not skipped).
@@ -91,6 +96,9 @@ const Tx = struct {
     /// Where its entry ends in the log file; 0 when the log does not
     /// hold it (never written, cut, or lost).
     log_end: u64,
+    /// Its entry's time: a mutation's, or for an entry of no
+    /// transaction the clock's.
+    timestamp_s: i64,
     /// With `run_ended`: the end it records (`EndKind`).
     end: EndKind = .none,
 
@@ -176,6 +184,10 @@ const Stats = struct {
     /// Entries 5 written, and dispatches started with the end one gave.
     runs_ended: u64 = 0,
     ends_recovered: u64 = 0,
+    /// Starts at which the clock was behind the log's last mutation, and
+    /// those at which another entry was later than every mutation's.
+    starts_clock_behind: u64 = 0,
+    starts_other_later: u64 = 0,
 };
 
 const Env = struct {
@@ -201,6 +213,9 @@ const Env = struct {
     /// The log's file was swapped for one that takes no writes; the
     /// log learns it at its next write.
     log_broken: bool = false,
+    /// The server's clock, in seconds: stepped either way
+    /// (`clock_step`).
+    clock_s: i64 = 1_700_000_000,
     stats: Stats = .{},
 
     fn path(env: *Env, buf: *[200]u8, comptime name: []const u8, n: usize) [:0]const u8 {
@@ -220,6 +235,25 @@ const Env = struct {
             .{@as(i64, @intCast(txid))},
         ).?;
         return row.n == 1;
+    }
+
+    /// The time of a mutation that starts now, as its entry has it: the
+    /// clock's, or after the last one's, which is in the same second or
+    /// the next (`StateMachine.mutation_issue`).
+    fn mutation_time(env: *Env) i64 {
+        const after_s = env.wal.mutation_timestamp_s + @intFromBool(env.prng.boolean());
+        return @max(env.clock_s, after_s);
+    }
+
+    /// Time passes; now and then the clock is set back or ahead, by up
+    /// to a day.
+    fn clock_step(env: *Env) void {
+        env.clock_s += env.prng.int_inclusive(u8, 2);
+        if (!env.prng.chance(PRNG.ratio(1, 16))) return;
+        const step_s: i64 = env.prng.int_inclusive(u32, std.time.s_per_day);
+        env.clock_s += if (env.prng.boolean()) step_s else -step_s;
+        // Two thousand events of a day each would not reach it.
+        assert(env.clock_s > 0);
     }
 
     fn pending_remove(env: *Env, op: u64) void {
@@ -256,7 +290,7 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
 
     log.info("wal recovery fuzz done: transactions={d} starts={d} set_aside={d} " ++
         "missing_reported={d} refused={d} recoveries_interrupted={d} log_off_refused={d} " ++
-        "runs_ended={d} ends_recovered={d}", .{
+        "runs_ended={d} ends_recovered={d} starts_clock_behind={d} starts_other_later={d}", .{
         env.stats.transactions,
         env.stats.starts,
         env.stats.asides,
@@ -266,6 +300,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         env.stats.log_off_refused,
         env.stats.runs_ended,
         env.stats.ends_recovered,
+        env.stats.starts_clock_behind,
+        env.stats.starts_other_later,
     });
     // Generator-coverage gate: a run of this length that never set an
     // entry aside, reported a hole or refused a log tested nothing.
@@ -277,6 +313,8 @@ pub fn main(allocator: std.mem.Allocator, args: FuzzArgs) !void {
         assert(env.stats.runs_ended > 0);
         assert(env.stats.ends_recovered > 0);
         assert(env.stats.recoveries_interrupted > 0);
+        // The clock was behind the log at a start.
+        assert(env.stats.starts_clock_behind > 0);
     }
 }
 
@@ -307,6 +345,7 @@ fn log_before_database(env: *Env) void {
 
 fn event(env: *Env) !void {
     const prng = env.prng;
+    env.clock_step();
     switch (prng.enum_weighted(Event, .{
         .plain = 30,
         .dispatch = 25,
@@ -397,11 +436,21 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
 
     const dispatch = dispatch_section();
     const op = env.wal.op;
+    const timestamp_s = env.mutation_time();
     switch (kind) {
-        .plain => env.wal.prepare_writes(.fuzz_write, 1, "", 0, "", 0, null, &env.scratch),
+        .plain => env.wal.prepare_writes(
+            .fuzz_write,
+            timestamp_s,
+            "",
+            0,
+            "",
+            0,
+            null,
+            &env.scratch,
+        ),
         .dispatch => env.wal.prepare_writes(
             .fuzz_write,
-            1,
+            timestamp_s,
             "",
             0,
             &dispatch,
@@ -411,7 +460,7 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
         ),
         .completion, .completion_failure => env.wal.prepare_completion(
             .fuzz_write,
-            1,
+            timestamp_s,
             "",
             0,
             if (dispatches) &dispatch else "",
@@ -443,6 +492,7 @@ fn transact(env: *Env, kind: Tx.Kind, death: Death) !void {
         .completes = completes,
         .dispatches = dispatches,
         .log_end = if (env.wal.disabled) 0 else env.log_size(),
+        .timestamp_s = timestamp_s,
     });
     env.stats.transactions += 1;
 
@@ -484,12 +534,12 @@ fn dispatch_end(env: *Env, kind: Tx.Kind) !void {
         .dead_dispatch => wt.append_dead_dispatch(
             &env.wal,
             .fuzz_worker,
-            1,
+            env.clock_s,
             .{ .op = completes, .index = 0 },
         ),
         .run_named_none => env.wal.append_dispatch_end(
             .fuzz_worker,
-            1,
+            env.clock_s,
             .{ .op = completes, .index = 0 },
             .run_named_none,
             &env.scratch,
@@ -503,6 +553,7 @@ fn dispatch_end(env: *Env, kind: Tx.Kind) !void {
         .completes = completes,
         .dispatches = false,
         .log_end = if (env.wal.disabled) 0 else env.log_size(),
+        .timestamp_s = env.clock_s,
     });
     env.pending_remove(completes);
 }
@@ -523,7 +574,7 @@ fn run_ended(env: *Env) !void {
     const data: []const u8 = if (end == .threw) "" else end_named_data;
     env.wal.append_run_ended(
         .fuzz_worker,
-        1,
+        env.clock_s,
         .{ .op = env.pending[at], .index = 0 },
         .{ .reference = 0x7e5, .end = end_of(end), .data = data },
         &env.scratch,
@@ -536,6 +587,7 @@ fn run_ended(env: *Env) !void {
         .completes = env.pending[at],
         .dispatches = false,
         .log_end = if (env.wal.disabled) 0 else env.log_size(),
+        .timestamp_s = env.clock_s,
         .end = end,
     });
     env.stats.runs_ended += 1;
@@ -772,6 +824,8 @@ fn verify(env: *Env) void {
     var expected_ends: [pending_max]EndKind = undefined;
     var expected_len: u8 = 0;
     var missing = false;
+    var mutation_latest_s: i64 = 0;
+    var other_latest_s: i64 = 0;
     for (env.txs.items) |*tx| {
         const in_log = tx.log_end != 0;
         const in_db = Tx.in_transaction(tx.kind) and env.db_has(tx.txid);
@@ -782,6 +836,8 @@ fn verify(env: *Env) void {
         if (!in_log) continue;
 
         assert(env.wal.op > tx.op);
+        const latest_s = if (Tx.in_transaction(tx.kind)) &mutation_latest_s else &other_latest_s;
+        latest_s.* = @max(latest_s.*, tx.timestamp_s);
         if (tx.kind == .run_ended) {
             // I3: the end the log holds, the last one kept: a first, or
             // a named end failing for good.
@@ -810,6 +866,9 @@ fn verify(env: *Env) void {
         }
     }
     assert(env.wal.recovery.resolves_unmatched == 0);
+    assert(env.wal.mutation_timestamp_s == mutation_latest_s);
+    if (env.clock_s < mutation_latest_s) env.stats.starts_clock_behind += 1;
+    if (other_latest_s > mutation_latest_s) env.stats.starts_other_later += 1;
 
     // Pending is exactly what those entries say: the dispatches with
     // no terminal entry.

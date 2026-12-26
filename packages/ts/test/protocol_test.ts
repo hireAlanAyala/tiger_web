@@ -260,10 +260,12 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
 
     // The context of a CALL of an operation, as this SDK reads it.
     const call = parseCallFrame(bytes);
-    const context = [...named.keys()].find((name) => name.endsWith(".context.now_ms"))?.slice(0, -7);
+    const context = [...named.keys()].find((name) => name.endsWith(".context.now_us"))?.slice(0, -7);
     if (call !== null && context !== undefined) {
       const read = operationContextRead(call.args);
-      assertEq(String(read.now), named.get(`${context}.now_ms`)!.value, `${frame.name}: now`);
+      const time = named.get(`${context}.now_us`)!.value;
+      assertEq(String(read.now_us), time, `${frame.name}: now_us`);
+      assertEq(String(read.now), String(BigInt(time) / 1000n), `${frame.name}: now`);
       const idOrNull = (name: string) => /^0+$/.test(named.get(name)!.value) ? null : named.get(name)!.value;
       assertEq(read.visitor, idOrNull(`${context}.visitor`), `${frame.name}: visitor`);
       assertEq(read.user, idOrNull(`${context}.user`), `${frame.name}: user`);
