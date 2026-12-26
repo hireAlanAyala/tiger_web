@@ -3089,7 +3089,7 @@ fn call_read(env: *Env, index: u8) ?Call {
     const context = protocol.operation_context_read(call.args).?;
     // The time of the operation the slot holds, whichever CALL of it
     // this is.
-    assert(context.now_ms == env.server.pipeline_slots[index].now_ms);
+    assert(context.now_us == env.server.pipeline_slots[index].now_us);
     return .{
         .slot = index,
         .assignment = call.assignment,
@@ -3492,7 +3492,7 @@ fn handle_render_answer(env: *Env, call: Call) void {
 /// a request no route of which names one (a GET: no write's route has
 /// that method) is a violation, however well it reads: the turn and the
 /// time a write takes are taken before the first CALL
-/// (`ServerMutationsType.request_may_write`).
+/// (`ServerMutationsType.request_kind`).
 fn route_answer_make(env: *Env) RouteRecord {
     var record = route_make(env);
     switch (env.request.kind) {
@@ -3992,7 +3992,7 @@ fn result_check(env: *Env, call: Call, flag: FlagMode, data: []const u8, answere
     if (entry) |bytes| {
         const header = entry_header(bytes);
         assert(header.entry_flags != .run_ended);
-        assert(header.timestamp == @divFloor(call.context.now_ms, std.time.ms_per_s));
+        assert(header.timestamp == @divFloor(call.context.now_us, std.time.us_per_s));
     }
     revoke_observe(env, entry);
     if (answered.route != null) {

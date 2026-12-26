@@ -173,7 +173,7 @@ test "cron: a run is given the time, no request, and the rows its prefetch read 
     try std.testing.expect(!seen.routed);
     try std.testing.expectEqual(@as(u16, 0), seen.body_len);
     try std.testing.expectEqual(@as(u128, 0), seen.id);
-    try std.testing.expect(seen.now_ms > 1);
+    try std.testing.expect(seen.now_us > 1);
     try std.testing.expectEqual(@as(u8, 1), seen.row_set_count);
     try std.testing.expect(std.mem.indexOf(u8, seen.rows(), "expired@sim") != null);
     try std.testing.expect(std.mem.indexOf(u8, seen.rows(), "kept@sim") == null);
@@ -200,7 +200,7 @@ test "cron: a run's writes are committed with a log entry stamped with its time"
     try std.testing.expect(header.entry_flags == .normal);
     try std.testing.expectEqual(@as(u8, 1), header.write_count);
     try std.testing.expectEqual(
-        @divFloor(h.sidecar.cron_seen[1].now_ms, std.time.ms_per_s),
+        @divFloor(h.sidecar.cron_seen[1].now_us, std.time.us_per_s),
         header.timestamp,
     );
     // Applied: the row cannot be inserted again.
@@ -308,8 +308,9 @@ test "cron: the turn given back: a submitted operation, then a cron, then reques
     h.prepare_next_request();
 
     // A mutation holds the turn, unanswered. Meanwhile the worker's
-    // run ends naming an operation, another mutation arrives, and the
-    // cron comes due: all three wait, and none has a slot.
+    // run ends naming an operation, whose first trip goes out beside
+    // it, another mutation of one trip arrives, and the cron comes due:
+    // these two wait, for a slot and for the mutations in flight.
     h.inject_post();
     h.run_server_until(one_slot_handle_pending);
     h.worker_answer(.{ .named = .{
@@ -320,8 +321,8 @@ test "cron: the turn given back: a submitted operation, then a cron, then reques
     h.inject_post_b();
     h.run_server_until(purge_due);
     run_server_ticks(&h, 10);
-    try std.testing.expect(!h.submitted_in_slot());
-    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .idle));
+    try std.testing.expect(h.submitted_in_slot());
+    try std.testing.expectEqual(@as(u32, 0), slots_in_stage(&h, .idle));
     try std.testing.expect(purge_due(&h));
 
     const calls_before = h.sidecar.calls_order_count;
@@ -338,6 +339,42 @@ test "cron: the turn given back: a submitted operation, then a cron, then reques
         &.{ .request, .submitted, .submitted, .cron, .request },
         order,
     );
+}
+
+test "cron: one that writes is not kept waiting by writes of two trips that keep coming" {
+    // It starts when no mutation is in flight, and here one always is
+    // (`tick_handles_slow`): once it is due, the next ones wait for it.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    h.connect_sidecar();
+    purge_due_within(&h, 50);
+    const clients = [_]usize{ 1, 2, 3, 4, 5, 6, 7 };
+    for (clients) |client| h.io.connect_client(client, TestHarness.http_listen_fd);
+    h.tick_all();
+    const body = "{\"name\":\"A\"}";
+    for (clients) |client| h.io.inject_post(client, sidecar_harness.two_trips_path, body);
+    const crons_before = h.sidecar.cron_calls_processed;
+    var answers: u32 = 0;
+    var answers_due: u32 = 0;
+    var handle_ticks: [sidecar_harness.Server.pipeline_slots_max]u32 = @splat(0);
+    for (0..2_000) |_| {
+        h.tick_handles_slow(&handle_ticks);
+        if (h.sidecar.cron_calls_processed > crons_before) break;
+        const due = purge_due(&h);
+        for (clients) |client| {
+            const answer = h.io.read_response(client) orelse continue;
+            try answer.expect_ok();
+            answers += 1;
+            if (due) answers_due += 1;
+            h.io.clear_response(client);
+            h.io.inject_post(client, sidecar_harness.two_trips_path, body);
+        }
+    } else return error.TestUnexpectedResult;
+    // It was kept busy, and no more than what was in flight came first.
+    try std.testing.expect(answers > 4);
+    try std.testing.expect(answers_due <= 2);
 }
 
 test "cron: a run does not disturb a request on another slot" {

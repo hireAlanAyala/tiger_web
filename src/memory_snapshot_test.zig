@@ -108,15 +108,15 @@ test "memory snapshot" {
         \\     82784 a connection (request_body_max, send_buf_max)
         \\    131072 a large response buffer (response_large_max)
         \\    262152 a message of the control socket (frame_max)
-        \\    904624 the server's struct (wal entry_max, pending_dispatches_max)
+        \\    904640 the server's struct (wal entry_max, pending_dispatches_max)
         \\  10596352 the connections (connections_max)
         \\   1048576 the large response buffers (response_large_buffers_max)
         \\  13631904 the control socket (sidecar_count, worker_processes_max)
         \\   9764864 the workers' shared memory (in_flight_workers_max, frame_max)
         \\    244170 the rows of the CALL being built (frame_max)
-        \\  41275354 in all, 4 slots (pipeline_slots_max)
-        \\  46294682 in all, 8 slots (pipeline_slots_max)
-        \\  76410650 in all, 32 slots (pipeline_slots_max)
+        \\  41275370 in all, 4 slots (pipeline_slots_max)
+        \\  46294698 in all, 8 slots (pipeline_slots_max)
+        \\  76410666 in all, 32 slots (pipeline_slots_max)
         \\
     ).diff(stream.getWritten());
 }

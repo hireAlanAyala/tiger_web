@@ -2530,7 +2530,7 @@ fn run_fuzz(seed: u64) !void {
         App.fault_prng = &sim_fault_prng;
         App.fault_busy_ratio = PRNG.ratio(prng.range_inclusive(u64, 5, 20), 100);
         var sm = StateMachine.init(&storage, 0, test_key);
-        sm.now_ms = 1_700_000_000_000;
+        sm.set_time(1_700_000_000_000_000);
         var time_sim = init_time(.{});
         var tracer = try Trace.Tracer.init(std.testing.allocator, time_sim.time(), .{});
         defer tracer.deinit(std.testing.allocator);

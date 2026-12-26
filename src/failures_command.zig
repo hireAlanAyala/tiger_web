@@ -821,7 +821,7 @@ pub fn call_write(out: anytype, call: []const u8, names: Names, registry: u32) !
     const context = protocol.operation_context_read(args) orelse
         return out.writeAll("call context      cut short\n");
     try out.writeAll("call time         ");
-    try time_write(out, context.now_ms);
+    try time_write(out, @divFloor(context.now_us, std.time.us_per_ms));
     try out.print("\ncall visitor      {x:0>32}\ncall user         {x:0>32}\n", .{
         context.visitor,
         context.user,
@@ -1126,7 +1126,7 @@ test "failures command: a CALL is decoded, and one cut short is said" {
     const body = "{\"name\":\"a thing\"}";
     const len = sd.build_frame(&frame, 9, &.{
         .context = .{
-            .now_ms = 1_765_524_587_123,
+            .now_us = 1_765_524_587_123_456,
             .visitor = 0xabc,
             .user = 0,
             .seed = @splat(0x5e),

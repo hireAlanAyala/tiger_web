@@ -430,13 +430,13 @@ tiger-web failures --export=lamp.json tiger_web.db b629f562
 
 ```json
 {
-  "tiger_web_call": 2,
+  "tiger_web_call": 3,
   "kind": "handle_render",
   "request_id": 2,
   "operation": "create_product",
   "id": "00000000000000000000000000000000",
   "context": {
-    "time_ms": 1797120180077,
+    "time_us": 1797120180077123,
     "time": "2026-12-13T00:03:00.077Z",
     "visitor": "4276b598cce9120cbf29db6a37366e35",
     "user": null,
@@ -524,12 +524,12 @@ NODE_OPTIONS=--inspect-brk tiger-web replay lamp.json
 
 | Field | What it is |
 |---|---|
-| `tiger_web_call` | The text's version: `2` |
+| `tiger_web_call` | The text's version: `3` |
 | `kind` | `route_prefetch` (the first trip of a request of two: `route` and `prefetch`), `handle_render` (`handle` and `render`, and `route` first when it carries the request), or `submitted_prefetch` (the first trip of an action a worker submitted: its `prefetch`) |
 | `request_id` | The trip's number on the wire. Optional: 1 when left out |
 | `operation` | The action's name. Not in a `route_prefetch`: its `route` decides |
 | `id` | The action's id, 32 hex digits |
-| `context.time_ms`, `context.time` | The action's time, in milliseconds and as `2026-12-13T00:03:00.077Z` (UTC). Give either, or both alike |
+| `context.time_us`, `context.time` | The action's time: `now_us`, in microseconds, and as `2026-12-13T00:03:00.077Z` (UTC, to the millisecond). Give either, or both alike |
 | `context.visitor`, `context.user` | Who is asking, 32 hex digits, or `null`. A request has a visitor; a cron's run and an action a worker submitted have neither. One action can be both a request and a submitted one: the visitor tells which |
 | `context.seed` | The seed of the handlers' `random`, 64 hex digits |
 | `context.dispatch` | The order of dispatch a call from the page stated (`ctx.dispatch`): `{"page": <32 hex digits>, "order": <from 1>}`, or `null` for a navigation, a form, a cron's run, an action a worker submitted and a live page rendered again |

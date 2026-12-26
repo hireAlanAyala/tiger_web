@@ -150,8 +150,12 @@ fn call_random(arena: std.mem.Allocator, prng: *PRNG) !Call {
         .kind = kind,
         .request_id = if (prng.boolean()) prng.int(u64) else 1,
         .context = .{
-            .now_ms = switch (prng.chances(.{ .now = 6, .first = 1, .last = 1, .any = 2 })) {
-                .now => @intCast(prng.range_inclusive(u64, 1_700_000_000_000, 1_900_000_000_000)),
+            .now_us = switch (prng.chances(.{ .now = 6, .first = 1, .last = 1, .any = 2 })) {
+                .now => @intCast(prng.range_inclusive(
+                    u64,
+                    1_700_000_000_000_000,
+                    1_900_000_000_000_000,
+                )),
                 .first => 1,
                 .last => 1 << 53,
                 .any => @intCast(prng.range_inclusive(u64, 1, 1 << 53)),

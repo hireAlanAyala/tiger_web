@@ -24,6 +24,7 @@ const two_slots_handle_pending = sidecar_harness.two_slots_handle_pending;
 const slots_in_stage = sidecar_harness.slots_in_stage;
 const one_slot_handle_pending = sidecar_harness.one_slot_handle_pending;
 const run_server_ticks = sidecar_harness.run_server_ticks;
+const one_slot_waits_for_the_turn = sidecar_harness.one_slot_waits_for_the_turn;
 const failures_counted = sidecar_harness.failures_counted;
 const expect_failures_counted = sidecar_harness.expect_failures_counted;
 const expect_no_failures_counted = sidecar_harness.expect_no_failures_counted;
@@ -1151,21 +1152,18 @@ test "sidecar: the response timeout kills the process that does not answer, not 
     try std.testing.expectEqualSlices(u64, &.{process_b}, h.kills());
 }
 
-fn one_connection_waits(h: *TestHarness) bool {
-    return h.server.mutation_waiting_head != null;
-}
-
-fn waiter_sent_its_first_call(h: *TestHarness) bool {
-    return slots_in_stage(h, .handle_pending) == 0 and
-        slots_in_stage(h, .route_prefetch_pending) == 1;
+fn waiter_sent_its_second_call(h: *TestHarness) bool {
+    return h.server.pipeline_slots[0].stage == .idle and
+        h.server.pipeline_slots[1].stage == .handle_pending;
 }
 
 test "sidecar: a mutation that waited behind a stuck one is timed from its own CALL" {
     // Connection 0's process takes the mutation turn with a one-trip
-    // mutation and hangs. A two-trip mutation waits for the turn. When
-    // the timeout closes connection 0, the waiting mutation's first CALL
-    // goes to connection 1's process, which answers it in 500 ms and
-    // keeps its connection: the wait was not that process's.
+    // mutation and hangs. A two-trip mutation given to connection 1's
+    // process waits for the turn. When the timeout closes connection 0,
+    // the waiting mutation sends its second CALL, and its process,
+    // answering it in 500 ms, keeps its connection: the wait was not
+    // that process's.
     var h: TestHarness = undefined;
     try h.init();
     defer h.deinit();
@@ -1183,13 +1181,11 @@ test "sidecar: a mutation that waited behind a stuck one is timed from its own C
     h.run_server_until(one_slot_handle_pending);
     try std.testing.expectEqual(@as(?u8, 0), h.server.mutation_turn);
     h.io.inject_post(TestHarness.http_slot_b, two_trips_path, "{\"name\":\"B\"}");
-    h.run_until(one_connection_waits);
+    h.run_until(one_slot_waits_for_the_turn);
+    try std.testing.expect(h.server.pipeline_slots[1].channel.? == &h.server.sidecar_channels[1]);
     h.sidecar_b.enabled = false;
 
-    h.run_server_until(waiter_sent_its_first_call);
-    const holder = h.server.mutation_turn.?;
-    const channel = h.server.pipeline_slots[holder].channel.?;
-    try std.testing.expect(channel == &h.server.sidecar_channels[1]);
+    h.run_server_until(waiter_sent_its_second_call);
     run_server_ticks(&h, 50);
     h.sidecar_b.enabled = true;
     const resps = h.wait_both_responses() orelse return error.TestUnexpectedResult;

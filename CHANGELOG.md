@@ -8,15 +8,21 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 - [#108](https://github.com/hireAlanAyala/tiger_web/pull/108)
 
-  The `now` of an action that writes only goes forward, even when the machine's clock is set back
-  and across a restart: the clock, or 1 ms after the last write's, whichever is later. Times that
-  writes record are in the order the writes happened.
+  Actions that write commit in the order of their times, even when the machine's clock is set back
+  and across a restart. `ctx.now` never goes back from one write to the next, and `ctx.now_us` is
+  new: the same time to the microsecond, different for every write, for "newest" and "changed
+  since".
 
-  - A read's `now` is still the clock's, so it can be earlier than a time a write recorded. More
-    than 1,000 writes a second, kept up, run ahead of the clock; past 60 s the log says so once.
-  - A write whose prefetch the build cannot read (two round trips) no longer overlaps another on
-    its first trip. With 64 clients at once the example's `create_order` went from 60,000 to 38,000
-    a second; with one client it did not change.
+  - `ctx.now` may be the same for two writes of one millisecond. Order rows by `now_us`.
+  - A read's `now` is still the clock's, so after the clock was set back it can be earlier than a
+    time a write recorded. Past 60 s the log says so once.
+  - Fixed: one-trip writes (a prefetch the build can read) were not answered at all while other
+    clients kept sending two-trip writes. With 32 clients of each: 0 a second before, 19,500 now.
+  - Two-trip writes, one-trip writes, and reads beside writes are within 2% of before with 64
+    clients at once. Clients that alternate one-trip and two-trip writes lose 3%: 40,200 to 39,000
+    a second.
+  - Breaking: a CALL written as text by an older version (`failures --export=x.json`) is refused.
+    Export it again.
 
 - [#107](https://github.com/hireAlanAyala/tiger_web/pull/107)
 

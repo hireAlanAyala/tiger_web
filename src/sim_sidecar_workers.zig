@@ -1634,9 +1634,6 @@ test "worker: sixteen dispatches whose operations each dispatch: none waits for 
     try runs_answer_until(&h, .named, all_held, 0);
     try held.expect_hit();
     try std.testing.expectEqual(pending_max, h.server.pending_index.len);
-    // One operation at a time holds the mutation turn, so each of the
-    // thirty-two refused ended a request process of its own.
-    try std.testing.expectEqual(2 * @as(usize, pending_max), h.kills().len);
 
     // New code releases them: their failure operations commit.
     h.sidecar.submitted_fan_out = 0;
@@ -1884,8 +1881,7 @@ test "worker: with no worker process idle a dispatch waits; its deadline counts 
 
 test "mutation turn: an operation a run submitted waits for the mutation in flight" {
     // A submitted operation writes, so it must not land between another
-    // mutation's rows and its writes: it waits for the turn, and takes
-    // no slot while it waits.
+    // mutation's rows and its writes: its handle waits for the turn.
     var h: TestHarness = undefined;
     try h.init_options(.{ .wal = true });
     defer h.deinit();
@@ -1896,7 +1892,7 @@ test "mutation turn: an operation a run submitted waits for the mutation in flig
     h.prepare_next_request();
 
     // A mutation goes out and is not answered; meanwhile the run ends,
-    // naming an operation.
+    // naming an operation, whose prefetch CALL goes out beside it.
     h.io.inject_put(
         TestHarness.http_slot,
         "/products/aabbccdd11223344aabbccdd11223344",
@@ -1905,16 +1901,16 @@ test "mutation turn: an operation a run submitted waits for the mutation in flig
     h.run_server_until(one_slot_handle_pending);
     h.worker_answer(answer_named);
     run_server_ticks(&h, 20);
-    try std.testing.expect(!h.submitted_in_slot());
+    try std.testing.expect(h.submitted_in_slot());
     try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .handle_pending));
     const first = &h.server.pipeline_slots[h.server.mutation_turn.?];
     try std.testing.expect(first.kind != .submitted);
 
-    // The sidecar answers. The submitted operation's first CALL goes
-    // out once the mutation has committed and given the turn up.
+    // The sidecar answers both CALLs. The submitted operation's handle
+    // goes out once the mutation has committed and given the turn up.
     h.sidecar.tick();
     h.run_server_until(submitted_has_the_turn);
-    try std.testing.expectEqual(@as(u32, 0), slots_in_stage(&h, .handle_pending));
+    try std.testing.expectEqual(@as(u32, 1), slots_in_stage(&h, .handle_pending));
     try std.testing.expectEqual(@as(u32, 0), h.sidecar.submitted_handle_calls);
 
     const resp = h.wait_response() orelse return error.TestUnexpectedResult;
@@ -1927,7 +1923,7 @@ test "mutation turn: an operation a run submitted waits for the mutation in flig
 fn submitted_has_the_turn(h: *TestHarness) bool {
     const holder = h.server.mutation_turn orelse return false;
     const slot = &h.server.pipeline_slots[holder];
-    return slot.stage == .route_prefetch_pending and slot.kind == .submitted;
+    return slot.stage == .handle_pending and slot.kind == .submitted;
 }
 
 test "worker: one that asks one query more than it has fails, as one that threw" {
@@ -2439,7 +2435,7 @@ test "operation time: an operation a run submitted has its own time, later than 
     try std.testing.expectEqual(@as(u32, 1), h.sidecar.call_times_count);
     const dispatch = h.sidecar.call_times[0];
     try std.testing.expectEqual(.handle_render, dispatch.function);
-    const dispatch_s = @divFloor(dispatch.now_ms, std.time.ms_per_s);
+    const dispatch_s = @divFloor(dispatch.now_us, std.time.us_per_s);
     try std.testing.expectEqual(dispatch_s, h.server.pending_index.entries[0].dispatched_at);
     try std.testing.expectEqual(dispatch_s, (try h.wal_entry_last()).timestamp);
 
@@ -2451,12 +2447,12 @@ test "operation time: an operation a run submitted has its own time, later than 
     const handle = h.sidecar.call_times[2];
     try std.testing.expectEqual(.submitted_prefetch, prefetch.function);
     try std.testing.expectEqual(.handle_render, handle.function);
-    try std.testing.expectEqual(prefetch.now_ms, handle.now_ms);
+    try std.testing.expectEqual(prefetch.now_us, handle.now_us);
     try std.testing.expectEqual(@as(u128, 0), handle.visitor);
-    try std.testing.expect(prefetch.now_ms >= dispatch.now_ms + 1_500);
+    try std.testing.expect(prefetch.now_us - dispatch.now_us >= 1_500 * std.time.us_per_ms);
     const entry = try h.wal_entry_last();
     try std.testing.expect(entry.completes_op != 0);
-    try std.testing.expectEqual(@divFloor(prefetch.now_ms, std.time.ms_per_s), entry.timestamp);
+    try std.testing.expectEqual(@divFloor(prefetch.now_us, std.time.us_per_s), entry.timestamp);
 }
 
 // =====================================================================

@@ -159,7 +159,7 @@ const Revokes = struct {
         const user_index = prng.index(&users);
         // Monotone, as the server's are (`Revocations.cutoff`). Taken
         // from the clock, which the entry's time may be ahead of
-        // (`StateMachine.mutation_now_ms`): by up to two days here.
+        // (`StateMachine.mutation_issue`): by up to two days here.
         const ahead_s: i64 = if (prng.boolean())
             0
         else

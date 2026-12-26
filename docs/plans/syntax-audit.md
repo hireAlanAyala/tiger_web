@@ -1218,7 +1218,8 @@ db.queryAll("... WHERE expires_at <= ?1 LIMIT 100", msg.now)   // one round trip
 (10 ms) and taken by an operation when it takes its slot: every phase
 of the operation gets the same value (`req.now`, `msg.now`, `ctx.now`).
 It is not clamped and not an ordering (until ruling 2 below was built,
-2026-12-25: a mutation's now only goes forward): two operations may
+2026-12-25: a mutation's never goes back, and `now_us` beside it is the
+order): two operations may
 share one,
 and a clock set back gives a later operation an earlier time
 (`decision-operation-time.md`, decision 4). The log entry is stamped
@@ -1282,6 +1283,26 @@ Recorded as the verdict:
    replay stays exact. A read keeps the wall clock as it is. This
    overrules decision 4 of `decision-operation-time.md` ("Not
    clamped") for mutations.
+
+   **Changed by the owner on 2026-12-25**, on the review of a
+   TigerBeetle adviser ("Do what tiger beetle would recommend"), before
+   it was released. The ruling now reads: "Every action has one time,
+   fixed before any of its code runs. Writes commit in the order of
+   their times, which are strictly increasing in microseconds. `now` in
+   milliseconds never goes back from one write to the next, and may
+   repeat." What changed, and why:
+
+   - **A microsecond, not a millisecond, after the last.** A
+     millisecond made `now` outrun the clock above 1,000 mutations a
+     second, and a refused `create_order` counts as one: at 38,000 a
+     second it gained 37 seconds on the clock every second.
+   - **After the last time given, not the last committed.** The time is
+     fixed before the first CALL and the order it gives is kept to the
+     commit, so writes of two trips overlap on their first trips again.
+     Taking the time with the mutation turn had held the turn over
+     both trips: 60,000 a second became 38,000.
+   - **`ctx.now_us` is new**: the exact value, for "newest" and "changed
+     since", since `now` may repeat.
 3. **The same name drawn in two phases stays the same value; the same
    name drawn twice within one phase is an error.** A second draw is a
    copy-paste that silently gives two things one value. A loop builds
@@ -1292,7 +1313,8 @@ Recorded as the verdict:
 5. **Secrets drawn from `ctx.random` stay.** The guide says that the
    record file is as sensitive as the database (a recorded CALL holds
    the seed). Production refuses to start with the development key.
-6. **Left as they are:** `now` in milliseconds as a plain number, the
+6. **Left as they are:** `now` in milliseconds as a plain number (with
+   `now_us` beside it since 2026-12-25, ruling 2), the
    three draws (`id`, `int`, `bytes`), and workers given neither.
 
 ### The chat's view
@@ -1319,8 +1341,8 @@ goes forward, nor the development key.
   place) and fail on `'now'`, `'subsec'` and no argument. Not decided
   here.
 - **The last mutation's `now` after a restart.** Settled when ruling 2
-  was built (2026-12-25): the server starts from the last second it
-  logged plus one. The log is unchanged.
+  was built (2026-12-25): the server starts from the end of the last
+  second it logged. The log is unchanged.
 - **Ruling 3 needs state in a phase.** Today `random` keeps none. An
   error on a second draw needs the names drawn so far in the phase,
   and a stated limit on how many (with its reason and what an excess

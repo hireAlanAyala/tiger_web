@@ -541,12 +541,13 @@ function statementEncode(
 
 /// The operation's context, which the args of every CALL of an
 /// operation begin with (src/framework/protocol.zig,
-/// `operation_context_size`): [now_ms: u64 BE][visitor: 16 LE]
+/// `operation_context_size`): [now_us: u64 BE][visitor: 16 LE]
 /// [user: 16 LE][seed: 32][dispatch page: 16 LE][dispatch order: u32 BE],
 /// the same in every CALL of one operation.
 ///
-/// `now`: milliseconds since the Unix epoch, what `Date.now()` returns,
-/// given to each phase as `now`. `visitor` and `user`: who is asking,
+/// `now_us`: the operation's time, microseconds since the Unix epoch,
+/// given to each phase as `now_us`, and as `now`, whole milliseconds
+/// rounded down, what `Date.now()` returns. `visitor` and `user`: who is asking,
 /// as 32 lowercase hex characters, the way ids are given; zero is
 /// null. A request always has a visitor, and has a user when someone
 /// is signed in; an operation a worker submits and a cron's run have
@@ -561,13 +562,14 @@ function statementEncode(
 /// operation, a live page rendered again).
 ///
 /// Throws, failing the CALL, when the args are too short to hold it,
-/// the time is zero or past what a number holds exactly (2^53 ms, the
-/// year 287,396), a user comes with no visitor, the seed is all zeros,
+/// the time is zero or past what a number holds exactly (2^53 us, the
+/// year 2255), a user comes with no visitor, the seed is all zeros,
 /// a page of dispatch comes without an order or an order without a
 /// page, or an order of dispatch with no visitor: the server sends none of them, and a context read wrongly is
 /// worse than none.
 export interface OperationContext {
   now: number;
+  now_us: number;
   visitor: string | null;
   user: string | null;
   seed: Uint8Array;
@@ -586,9 +588,12 @@ export function operationContextRead(args: Uint8Array): OperationContext {
       `a CALL of ${args.length} bytes of args has no context (${operation_context_size})`);
   }
   const dv = new DataView(args.buffer, args.byteOffset, operation_context_size);
-  const nowMs = dv.getBigUint64(0, false);
-  if (nowMs === 0n || nowMs > BigInt(Number.MAX_SAFE_INTEGER)) {
-    throw new Error(`a CALL's time is ${nowMs} ms, not a time this SDK can give a handler`);
+  // A u64 of at most 2^53 - 1, read as two halves: no BigInt is made for
+  // each CALL.
+  const now_us = dv.getUint32(0, false) * 2 ** 32 + dv.getUint32(4, false);
+  if (now_us === 0 || now_us > Number.MAX_SAFE_INTEGER) {
+    const given = dv.getBigUint64(0, false);
+    throw new Error(`a CALL's time is ${given} us, not a time this SDK can give a handler`);
   }
   const visitor = idRead(args, 8);
   const user = idRead(args, 24);
@@ -608,7 +613,9 @@ export function operationContextRead(args: Uint8Array): OperationContext {
     throw new Error("a CALL states an order of dispatch with no visitor");
   }
   const dispatch = page === null ? null : Object.freeze({ page, order });
-  return { now: Number(nowMs), visitor, user, seed, dispatch };
+  // Below 2^53 the quotient of 1,000 is never rounded up to the next
+  // whole number, so `now` is the milliseconds that have passed.
+  return { now: Math.floor(now_us / 1000), now_us, visitor, user, seed, dispatch };
 }
 
 const hexDigits: string[] = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));

@@ -7,6 +7,7 @@
 
 export type {
   Now,
+  NowMicros,
   Random,
   DispatchOrder,
   RouteRequest,

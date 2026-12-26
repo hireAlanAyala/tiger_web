@@ -56,8 +56,8 @@ pub const Check = enum {
 /// (`EntryHeader.timestamp`, whole seconds) or the cutoff it records
 /// (`before_ms`), whichever is earlier. Neither is before the clock's
 /// whole second, and each can be ahead of it on its own: the time when
-/// mutations have outrun the clock (`StateMachine.mutation_now_ms`), the
-/// cutoff when an earlier one or a stamp was. A cookie lives by the
+/// the clock was set back (`StateMachine.mutation_issue`), the cutoff
+/// when an earlier one or a stamp was. A cookie lives by the
 /// clock, so the earlier is taken. A whole second: a row is kept up to a
 /// second longer, not deleted early for it.
 pub fn prune_below_ms(timestamp_s: i64, before_ms: i64) i64 {

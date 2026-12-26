@@ -168,7 +168,7 @@ function rowSetInteger(name: string, value: number): Buffer {
  *  operation have none), and its seed. Returns where the args after it
  *  begin. */
 function contextWrite(args: Buffer, visitor: boolean): number {
-  args.writeBigUInt64BE(1_765_000_000_123n, 0);
+  args.writeBigUInt64BE(1_765_000_000_123_456n, 0);
   if (visitor) args[8] = 0xab;
   args.fill(0x5e, 40, 72); // the seed
   return operation_context_size;

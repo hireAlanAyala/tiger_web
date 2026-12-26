@@ -36,15 +36,15 @@ visitor.
   The failure page, outcome `failed`, no slot and no record.
 - **Resolved once per request**, in `try_dispatch`, before anything else can
   answer it, and kept on the connection (`Connection.identity`) until
-  the next request: a request that waits for the mutation turn
-  keeps the identity it had. Each slot takes it
+  the next request: a request that waits for the mutation turn, its
+  connection or its slot, keeps the identity it had. Each slot takes it
   at dispatch (`PipelineSlot.identity`); the server's invariants pair
   the two.
 - **No valid cookie, a new visitor.** No cookie, a forged one, one of
   the old format: the server mints a visitor (`resolve_identity`) with
   user 0, and the response sets its cookie.
 - **Every CALL says who is asking.** Its args begin with the operation
-  context, 40 bytes: `[now_ms u64 BE][visitor 16 LE][user 16 LE]`
+  context, 40 bytes: `[time u64 BE][visitor 16 LE][user 16 LE]`
   (`protocol.operation_context_size`, protocol 11; since protocol 13
   the operation's random seed follows, 72 bytes,
   `decision-handler-random.md`). A worker's

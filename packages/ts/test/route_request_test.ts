@@ -92,13 +92,14 @@ function direct(outcome: RouteOutcome, requestBody: string): { id: string; data:
 
 // An operation's time, as a CALL gives it: milliseconds since the epoch.
 const now = 1_765_000_000_123;
+const now_us = 1_765_000_000_123_456;
 /** The operation's context a CALL gave: its time, a visitor, and a
  *  user signed in. */
 const visitor = "f123456789abcdef0123456789abcdef";
 const user = "00000000000000000000000000000007";
 const random = new HandlerRandom();
 random.seedSet(new Uint8Array(32).fill(0x5e));
-const context = { now, visitor, user, random };
+const context = { now, now_us, visitor, user, random };
 const uuid_a = "aabbccdd11223344aabbccdd11223344";
 const uuid_b = "0123456789abcdef0123456789abcdef";
 
@@ -125,6 +126,7 @@ assertEq(methodNames, ["get", "put", "post", "delete"], "method wire values");
   assertEq(seen.method, "get", "route sees the method");
   assertEq(seen.body, "{}", "route sees the raw body");
   assertEq(seen.now, now, "route sees the operation's time, a number of milliseconds");
+  assertEq(seen.now_us, now_us, "and in microseconds");
   assertEq(seen.visitor, visitor, "route sees the visitor");
   assertEq(seen.user, user, "route sees the user");
   assert(seen.random === random, "route sees the operation's randomness");

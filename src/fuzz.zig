@@ -84,7 +84,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     });
 
     var sm = StateMachine.init(&storage, seed, fuzz_test_key);
-    sm.now_ms = 1_700_000_000_000;
+    sm.set_time(1_700_000_000_000_000);
 
     // ID tracker: lightweight pool for generating messages that reference
     // existing entities. No domain validation — just remembers IDs that
@@ -149,7 +149,7 @@ pub fn main(_: std.mem.Allocator, args: FuzzArgs) !void {
     for (0..events_max) |event_i| {
         // Advance time by a random amount each iteration to exercise
         // order timeout paths. ~1-5 seconds per tick.
-        sm.now_ms += @as(i64, prng.range_inclusive(u32, 1, 5)) * std.time.ms_per_s;
+        sm.set_time(sm.now_us + @as(i64, prng.range_inclusive(u32, 1, 5)) * std.time.us_per_s);
         const operation = prng.enum_weighted(message.Operation, op_weights);
 
         log.debug("Running fuzz_ops[{}/{}] == {s}", .{ event_i, events_max, @tagName(operation) });

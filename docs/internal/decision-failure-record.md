@@ -289,14 +289,16 @@ successes recorded too, not only failures.
   streams' re-renders are recorded the same way. A worker's run is not: it is
   never replayed. Format version 2; a file of version 1 is moved aside.
 - **When.** Not when the answer is taken: the operation can still fail
-  after it (its writes, its queries), and its
+  after it (its writes, its queries, the mutation turn's wait), and its
   failure record holds that same CALL. A CALL is recorded when the
   server is done with it and nothing failed it: just before the
   operation's next CALL is written over it, or at its commit, the last
   step that can fail. So a CALL has one record, a call record or the
   failure of the operation that held it, never both, and the last
   trip's record names the log entry its writes went into
-  (`applied_op`, `applied_checksum`).
+  (`applied_op`, `applied_checksum`). A request whose client goes while
+  its answered route trip waits for the mutation turn is recorded as
+  answered there.
 - **Successes share the ring.** In development a success can push an
   old failure out. The larger ring bounds that: at ten calls a second
   4,096 slots hold seven minutes; a load test against `dev` goes round

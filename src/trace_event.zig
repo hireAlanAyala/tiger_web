@@ -406,6 +406,11 @@ pub const EventMetric = union(enum) {
     failure_records_dropped,
     failure_records_unwritten,
 
+    // Ours: how far the time last given to a mutation is ahead of the
+    // clock, in microseconds (`StateMachine.mutation_ahead_us`). About
+    // zero, unless the clock was set back.
+    mutation_time_ahead_us,
+
     pub const slot_limits = std.enums.EnumArray(Tag, u32).init(.{
         .connections_active = 1,
         .connections_receiving = 1,
@@ -430,6 +435,7 @@ pub const EventMetric = union(enum) {
         .failure_records_written = 1,
         .failure_records_dropped = 1,
         .failure_records_unwritten = 1,
+        .mutation_time_ahead_us = 1,
     });
 
     pub const slot_bases = array: {

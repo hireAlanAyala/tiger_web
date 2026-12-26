@@ -148,6 +148,7 @@ comptime {
     _ = @import("framework/cross_site.zig");
     _ = @import("framework/live.zig");
     _ = @import("framework/server_streams.zig");
+    _ = @import("framework/server_mutations.zig");
     _ = @import("framework/failure_record.zig");
     _ = @import("framework/json_validate.zig");
     _ = @import("framework/server_failures.zig");

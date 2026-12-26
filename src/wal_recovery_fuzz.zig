@@ -239,7 +239,7 @@ const Env = struct {
 
     /// The time of a mutation that starts now, as its entry has it: the
     /// clock's, or after the last one's, which is in the same second or
-    /// the next (`StateMachine.mutation_now_ms`).
+    /// the next (`StateMachine.mutation_issue`).
     fn mutation_time(env: *Env) i64 {
         const after_s = env.wal.mutation_timestamp_s + @intFromBool(env.prng.boolean());
         return @max(env.clock_s, after_s);

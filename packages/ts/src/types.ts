@@ -6,7 +6,8 @@
 //
 // Every phase is given `now`, the action's time: `req.now` in route,
 // `ctx.now` in prefetch, handle and render, and in the phases of an
-// action a worker submits. Use it, not `Date.now()`: see `Now`.
+// action a worker submits. Use it, not `Date.now()`: see `Now`. The same
+// time in microseconds is `now_us`: see `NowMicros`.
 // They are given `random` beside it, the action's randomness: use it,
 // not `Math.random()` or `crypto`: see `Random`.
 
@@ -19,12 +20,12 @@
  *  An action a worker submits is an action of its own and has its
  *  own `now`, not its dispatch's.
  *
- *  An action that writes has a `now` after that of every write before
- *  it, by a millisecond at least, even if the machine's clock is set
- *  back: the times writes record are in the order they happened. An
- *  action that only reads has the clock's, which may be earlier than a
- *  time a row holds. Rows one action writes share its `now`: for a key,
- *  use `random.id`.
+ *  `now` never goes back from one action that writes to the next, and
+ *  may repeat: two in the same millisecond have the same `now`. To order
+ *  rows, to find the newest, or to ask what changed since a time a page
+ *  was given, record `now_us` (`NowMicros`). An action that only reads
+ *  has the clock's, which may be earlier than a time a row holds. For a
+ *  key, use `random.id`.
  *
  *  A prefetch may pass it as a query parameter, `ctx.now` as it is
  *  (`db.query("... WHERE send_at <= ?1", ctx.now)`), and the server
@@ -33,6 +34,14 @@
  *  round trips. A `[worker]` function is not given it, and may read the
  *  real clock. */
 export type Now = number;
+
+/** The action's time, in microseconds since the Unix epoch: the exact
+ *  value `now` is rounded down from, the same in every phase. Each action
+ *  that writes has a later one than every write before it, by a
+ *  microsecond at least, even if the machine's clock is set back: the
+ *  times writes record are in the order the writes happened. Rows one
+ *  action writes share it. A whole number, exact until the year 2255. */
+export type NowMicros = number;
 
 /** The action's randomness: values drawn by name from a seed the
  *  framework gives each action. The same call gives the same value in
@@ -117,6 +126,7 @@ export interface RouteRequest {
   params: Record<string, string>;
   /** The action's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
+  now_us: NowMicros;
   /** The browser's id (see "Who is asking" above). */
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
@@ -145,6 +155,7 @@ export interface PrefetchContext {
   data: Record<string, unknown>;
   /** The action's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
+  now_us: NowMicros;
   /** The browser's id (see "Who is asking" above). */
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */
@@ -184,6 +195,7 @@ export interface HandleContext<P = any> {
   id: string;
   /** The action's time, in milliseconds since the Unix epoch (`Now`). */
   now: Now;
+  now_us: NowMicros;
   /** The browser's id (see "Who is asking" above); null for a cron's run
    *  and for an action a worker submits. */
   visitor: string | null;
@@ -340,6 +352,7 @@ export interface RenderContext<P = any> {
   /** The action's time, in milliseconds since the Unix epoch (`Now`):
    *  the one `handle` was given. */
   now: Now;
+  now_us: NowMicros;
   /** The browser's id (see "Who is asking" above). */
   visitor: string;
   /** The user signed in, or null (see "Who is asking" above). */

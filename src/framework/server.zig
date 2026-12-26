@@ -269,7 +269,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         assert(@hasDecl(StateMachine, "commit_batch"));
         assert(@hasDecl(StateMachine, "resolve_identity"));
         assert(@hasField(StateMachine, "secret_key"));
-        assert(@hasField(StateMachine, "now_ms"));
+        assert(@hasField(StateMachine, "now_us"));
     }
 
     return struct {
@@ -279,6 +279,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Its mutation turn, and the time taken with it
         /// (`server_mutations.zig`).
         pub const Mutations = ServerMutationsType(App, Server);
+        const MutationQueue = @import("server_mutations.zig")
+            .MutationQueueType(pipeline_slots_max);
         pub const Prefetch = ServerPrefetchType(App, Server);
         /// Its failures' references, lines and records (`server_failures.zig`).
         pub const Failures = ServerFailuresType(App, Server);
@@ -392,11 +394,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// connection's, copied with its identity; none for every
             /// other kind, a stream's re-render too. In every CALL.
             dispatch: http.Dispatch = http.Dispatch.none,
-            /// The operation's time, in milliseconds since the Unix
-            /// epoch: the server's clock (`StateMachine.now_ms`) when the
+            /// The operation's time, in microseconds since the Unix
+            /// epoch: the server's clock (`StateMachine.now_us`) when the
             /// operation took this slot, and for one that may write the
             /// later of that and one past the last mutation's
-            /// (`Mutations.turn_take`). Fixed for the operation's life:
+            /// (`Mutations.join`). Fixed for the operation's life:
             /// every phase sees it, every CALL of the operation carries
             /// it (`protocol.operation_context_size`), and its log entry
             /// and the dispatches it records are stamped with it (in
@@ -405,7 +407,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// The times of committed mutations are in their order; a
             /// read's is the wall clock's, which may step back. Zero
             /// when the slot is idle.
-            now_ms: i64 = 0,
+            now_us: i64 = 0,
+            /// Its connection was the first of those that wait to join
+            /// the mutations' queue (`dispatch_request`): a Zig
+            /// handler's mutation joins it after its `route`.
+            mutation_waited: bool = false,
             /// The operation's reference, taken with its time and as
             /// fixed: on its failure page, in every log line about it,
             /// and in its record (`server_failures.zig`). Random,
@@ -705,11 +711,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// TigerBeetle commits one prepare at a time. Reads take no
         /// turn and use every free slot.
         ///
-        /// Taken with the operation's time, before any of its phases
-        /// runs (`Mutations.turn_take`), given back when the slot is
-        /// reset or its route says it is a read. A request that finds
-        /// the turn taken waits in `mutation_waiting`, holding no slot.
+        /// Given to the first in `mutation_queue` (`Mutations.turn_take`)
+        /// and back when its slot is reset, or its route says it is a
+        /// read.
         mutation_turn: ?u8 = null,
+        /// The mutations in flight, in the order of their times, which
+        /// is the order they commit in (`server_mutations.zig`).
+        mutation_queue: MutationQueue = .{},
+        /// A cron that writes is due and waits for the queue to empty:
+        /// no mutation joins it meanwhile (`Workers.cron_try_start`).
+        mutation_cron_waits: bool = false,
+        /// The connections that wait to join it, holding no slot: the
+        /// first is a mutation that needs the queue empty, or waits for
+        /// a cron that does.
         mutation_waiting_head: ?*Connection = null,
         mutation_waiting_tail: ?*Connection = null,
 
@@ -1143,6 +1157,18 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// push to suspended queue. TB pattern: message stays in recv
         /// buffer, retried when resources free up.
         pub fn try_dispatch(server: *Server, conn: *Connection) void {
+            server.dispatch_request(conn, .fresh);
+        }
+
+        /// `.waited`: the first of the connections that wait to join the
+        /// mutations' queue, taken off to join it now
+        /// (`Mutations.resume_waiting`): those that wait still are
+        /// behind it.
+        pub fn dispatch_request(
+            server: *Server,
+            conn: *Connection,
+            turn: enum { fresh, waited },
+        ) void {
             assert(conn.state == .ready);
             // A request pipelined behind the response a dispatch is
             // sending (`Connection.send_complete` found it whole in the
@@ -1210,10 +1236,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                         );
                         return;
                     }
-                    server.dispatch_sidecar(conn, &route_result);
+                    server.dispatch_sidecar(conn, &route_result, turn == .waited);
                     return;
                 }
-                server.dispatch_native(conn);
+                server.dispatch_native(conn, turn == .waited);
                 return;
             }
 
@@ -1229,7 +1255,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Native dispatch: acquire an idle pipeline slot, set
         /// `.route` stage, hand off to `commit_dispatch`. No channel
         /// acquisition — native ops don't touch SHM transport.
-        fn dispatch_native(server: *Server, conn: *Connection) void {
+        fn dispatch_native(server: *Server, conn: *Connection, waited: bool) void {
             const slot = server.acquire_idle_slot() orelse {
                 if (_batch_profile_enabled) _batch_profile_suspended +%= 1;
                 server.suspend_connection(conn);
@@ -1242,8 +1268,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.identity == null);
             slot.identity = conn.identity.?;
             slot.dispatch = conn.request.?.dispatch;
-            assert(slot.now_ms == 0);
-            slot.now_ms = server.state_machine.now_ms;
+            assert(slot.now_us == 0);
+            slot.now_us = server.state_machine.now_us;
+            slot.mutation_waited = waited;
             Failures.slot_reference_take(server, slot);
             server.commit_dispatch(slot);
         }
@@ -1271,7 +1298,13 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// `route` is the entry of the project's route table the
         /// request matched: `try_dispatch` matched it to learn that
         /// the operation is the sidecar's, and it is not matched again.
-        fn dispatch_sidecar(server: *Server, conn: *Connection, route: *const RouteMatch) void {
+        /// `waited`: `dispatch_request`.
+        fn dispatch_sidecar(
+            server: *Server,
+            conn: *Connection,
+            route: *const RouteMatch,
+            waited: bool,
+        ) void {
             assert(conn.state == .ready);
 
             // Sidecar-readiness gate. Three cases:
@@ -1300,6 +1333,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 );
                 StreamRenders.request_failure_respond(server, conn, .nothing_applied, .none, null);
                 return;
+            }
+
+            // Asked before a slot, a reference and a seed are taken for it:
+            // a request that has to wait to join the mutations' queue has
+            // taken nothing, and is dispatched again when it may start.
+            const request = &conn.request.?;
+            const kind = Mutations.request_kind(request.method, request.path, route.operation);
+            if (kind != .read and !Mutations.may_start(server, kind, waited)) {
+                return Mutations.wait(server, conn, kind);
             }
 
             const slot = server.acquire_idle_slot() orelse {
@@ -1336,29 +1378,20 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             slot.channel = channel;
             slot.pending_since = server.tick_count;
             // Time, reference and seed are fixed here, for both round
-            // trips. A request that waits for the mutation turn
-            // (`Mutations.wait`) has run no phase yet, and takes new ones
-            // when it is dispatched again.
-            assert(slot.now_ms == 0);
-            slot.now_ms = server.state_machine.now_ms;
+            // trips and any wait for the mutation turn in between.
+            assert(slot.now_us == 0);
+            slot.now_us = server.state_machine.now_us;
             Failures.slot_reference_take(server, slot);
-            const request = &conn.request.?;
-            if (Mutations.request_may_write(request.method, request.path, route.operation)) {
-                if (server.mutation_turn != null) {
-                    // Nothing was read or sent. Give the slot to a
-                    // read; this request is re-dispatched when the
-                    // turn is free.
-                    slot.reset();
-                    Mutations.wait(server, conn);
-                    return;
-                }
-                Mutations.turn_take(server, slot);
+            switch (kind) {
+                .read => {},
+                .two_trips => Mutations.join(server, slot),
+                .barrier => Mutations.join_with_turn(server, slot),
             }
 
             switch (server.dispatch_sidecar_slot(slot, route, request)) {
                 .sent => StreamRenders.stream_render_start(server, slot, conn),
                 .not_sent => {
-                    Mutations.turn_release(server, slot);
+                    _ = Mutations.leave(server, slot);
                     // slot.reset() clears slot.channel, which is the
                     // implicit release — no explicit channel-release call.
                     slot.reset();
@@ -1413,7 +1446,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// True iff every pipeline slot has been pending longer than
         /// half the response timeout. Signals overload — new requests
         /// get the failure page immediately rather than queueing.
-        fn all_sidecar_slots_stuck(server: *Server) bool {
+        pub fn all_sidecar_slots_stuck(server: *Server) bool {
             comptime assert(sidecar_response_timeout_ticks > 1);
             const half_timeout = sidecar_response_timeout_ticks / 2;
             assert(half_timeout > 0);
@@ -1925,9 +1958,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 server.cancel_slot(slot, .out_of_dispatch, refused_outcome, failure);
                 return;
             }
-            // Routed to a read that shares its path with a mutation. The
-            // next mutation is woken when the dispatch below ends.
-            if (!slot.sidecar.is_mutation) Mutations.turn_release(server, slot);
+            // Routed to a read that shares its path with a mutation: the
+            // mutations after it do not wait for it.
+            const left = !slot.sidecar.is_mutation and Mutations.leave(server, slot);
             slot.stage = .execute_route_prefetch;
             server.tracer.start(.{ .pipeline_stage = .{
                 .stage = .execute_route_prefetch,
@@ -1935,6 +1968,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .op = @intFromEnum(slot.sidecar.operation),
             } });
             server.commit_dispatch_resume(slot);
+            if (left) Mutations.resume_waiting(server);
         }
 
         /// The server guessed the operation from the route pattern and
@@ -1974,9 +2008,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 .op = @intFromEnum(slot.sidecar.operation),
             } });
             // Give back the request state built for the guessed
-            // operation. The mutation turn, if the request took it, is
-            // kept with the operation's time: the route result says
-            // whether it is still needed.
+            // operation. Its place among the mutations, if it has one,
+            // is kept, with the turn if it took it: the route result
+            // says whether they are still needed.
             if (slot.sidecar.is_mutation) assert(Mutations.turn_held(server, slot));
             slot.sidecar.is_mutation = false;
             slot.sidecar.route_requested = false;
@@ -2100,11 +2134,12 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Cancel any pipeline slot using this connection.
             for (server.pipeline_slots, 0..) |*slot, si| {
                 if (slot.connection == conn and slot.stage != .idle) {
-                    // Its client went while it waited for its sidecar:
-                    // never from inside a dispatch,
+                    // Its client went while it waited for its sidecar or
+                    // the mutation turn: never from inside a dispatch,
                     // whose slot is let go before its answer is sent.
                     assert(!server.commit_dispatch_entered);
                     server.tracer.cancel_slot(@intCast(si));
+                    Failures.call_abandoned(server, slot);
                     server.pipeline_reset(slot);
                     break;
                 }
@@ -2265,8 +2300,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // driven retry. Cost is O(pipeline_slots_max) per tick, not O(N
             // connections) — bounded by the slot array scan in try_dispatch.
             // A slot reset outside a dispatch (its connection closed)
-            // gives the mutation turn back with no drain following.
-            Mutations.resume_waiter(server);
+            // leaves the mutations' queue with no drain following.
+            Mutations.resume_waiting(server);
             if (server.suspended_head != null) {
                 // An overdue stream first, as after a dispatch.
                 if (server.sidecar_bus_wired) StreamRenders.stream_rerender_try(server);
@@ -2282,6 +2317,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             }
             const send_overdue = server.live.periodic(server.connections, server.tick_count);
             if (send_overdue > 0) server.tracer.count(.streams_ended_send_overdue, send_overdue);
+            if (constants.verify) Mutations.turn_check(server);
             Failures.tick(server);
             server.log_metrics();
         }
@@ -2343,15 +2379,15 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
 
         /// Read the wall clock, every tick. Each operation takes the
         /// value when it takes its slot and keeps it to its end
-        /// (`PipelineSlot.now_ms`), so the clock moves on whatever is
+        /// (`PipelineSlot.now_us`), so the clock moves on whatever is
         /// in flight. It used to stand still while any slot was active,
         /// so that a request saw one time from start to commit: under
         /// steady load no tick found the pipeline idle and the time
         /// went stale for as long as the load lasted.
         pub fn update_time(server: *Server) void {
-            const now_ms = @divFloor(server.time.realtime(), std.time.ns_per_ms);
-            assert(now_ms > 0); // The wall clock of a running server is past the epoch.
-            server.state_machine.set_time(now_ms);
+            const now_us = @divFloor(server.time.realtime(), std.time.ns_per_us);
+            assert(now_us > 0); // The wall clock of a running server is past the epoch.
+            server.state_machine.set_time(now_us);
         }
 
         /// The operation's context its CALLs begin with
@@ -2360,7 +2396,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// submitted operation and a cron's run have no browser, and
         /// name no visitor and no user.
         pub fn operation_context(slot: *const PipelineSlot) proto_limits.OperationContext {
-            assert(slot.now_ms > 0);
+            assert(slot.now_us > 0);
             switch (slot.kind) {
                 .none => unreachable,
                 .request, .stream => {
@@ -2372,7 +2408,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     // A re-render: no call asked for it.
                     if (slot.kind == .stream) assert(slot.dispatch.page == 0);
                     return .{
-                        .now_ms = slot.now_ms,
+                        .now_us = slot.now_us,
                         .visitor = identity.visitor,
                         .user = identity.user,
                         .seed = slot.random.seed,
@@ -2390,7 +2426,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     }
                     assert(slot.dispatch.page == 0);
                     return .{
-                        .now_ms = slot.now_ms,
+                        .now_us = slot.now_us,
                         .visitor = 0,
                         .user = 0,
                         .seed = slot.random.seed,
@@ -2405,8 +2441,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// handler's `ctx.fw.now`.
         fn operation_time_s(slot: *const PipelineSlot) i64 {
             assert(slot.stage != .idle);
-            assert(slot.now_ms > 0);
-            return @divFloor(slot.now_ms, std.time.ms_per_s);
+            assert(slot.now_us > 0);
+            return @divFloor(slot.now_us, std.time.us_per_s);
         }
 
         /// Find a free pipeline slot. Round-robin across slots that have
@@ -2617,7 +2653,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// holds it across the async interval because commits are
         /// serial). Tiger-web's `_entered` is per-stack-frame, so
         /// nothing to clear here.
-        fn commit_dispatch_resume(server: *Server, slot: *PipelineSlot) void {
+        pub fn commit_dispatch_resume(server: *Server, slot: *PipelineSlot) void {
             assert(slot.stage != .idle);
             server.commit_dispatch(slot);
         }
@@ -2631,7 +2667,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// client that writes many short requests at once, each to an
         /// operation a Zig handler answers within its dispatch). Past it
         /// the drain is not ending: a bug, and the server stops.
-        const drain_passes_max: u32 = 1 + pipeline_slots_max +
+        pub const drain_passes_max: u32 = 1 + pipeline_slots_max +
             connections_max * http.requests_per_buffer_max(App.request_body_max);
 
         /// After a dispatch that let go of its slot, or a slot cancelled
@@ -2670,9 +2706,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.drain_pass_depth += 1;
             defer server.drain_pass_depth -= 1;
 
-            // The dispatch that just ended may have given the mutation
-            // turn back.
-            Mutations.resume_waiter(server);
+            // The dispatch that just ended may have been the mutation
+            // others wait for.
+            Mutations.resume_waiting(server);
             if (server.suspended_head == null) return;
             // A stream due for longer than `live_overdue_ms` goes before
             // a connection waiting for a slot (`Streams.next`).
@@ -2749,20 +2785,19 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             const handler = &server.handlers[idx];
             const msg = slot.msg();
 
-            if (msg.operation.is_mutation()) {
-                if (server.mutation_turn == null) {
-                    // `route`, which has run, is not given the time.
-                    Mutations.turn_take(server, slot);
-                } else if (!Mutations.turn_held(server, slot)) {
-                    // A sidecar's mutation is between its rows and its
-                    // writes. Nothing has been read for this one yet:
-                    // give the slot back and wait.
+            if (msg.operation.is_mutation() and !Mutations.queued(server, slot)) {
+                if (!Mutations.may_start(server, .barrier, slot.mutation_waited)) {
+                    // A sidecar's mutations are in flight. Nothing has
+                    // been read for this one yet: give the slot back
+                    // and wait.
                     server.tracer.cancel_slot(idx);
                     const waiting_conn = slot.connection.?;
                     server.pipeline_reset(slot);
-                    Mutations.wait(server, waiting_conn);
+                    Mutations.wait(server, waiting_conn, .barrier);
                     return false;
                 }
+                // `route`, which has run, is not given the time.
+                Mutations.join_with_turn(server, slot);
             }
 
             // Pair: `dispatch_native` gave the slot its connection's.
@@ -2875,8 +2910,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             var cause = if (refused) |outcome| Failures.native_cause(outcome) else .commit_failed;
             if (refused == null and is_mutation) {
                 const now_s = operation_time_s(slot);
-                // Pair: its time was taken with the turn (`turn_take`).
-                assert(slot.now_ms > sm.mutation_last_ms);
+                // Pair: the turn is the first one's (`turn_take`).
+                assert(server.mutation_queue.first().? == idx);
+                assert(slot.now_us > sm.mutation_committed_us);
                 if (revoke) |cutoff| {
                     if (!sm.revoke_write(cutoff, now_s)) refused = .failed;
                 }
@@ -2912,7 +2948,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (is_mutation) {
                 sm.commit_batch();
                 if (server.wal) |wal| wal.transaction_committed();
-                sm.mutation_committed(slot.now_ms);
+                sm.mutation_committed(slot.now_us);
                 assert(!slot.native_applied);
                 slot.native_applied = write_view.record_count > 0 or dispatches.count > 0 or
                     revoke != null;
@@ -3409,8 +3445,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 StreamRenders.stream_release(server, slot);
             }
             // A mutation no route of the request names: its phases ran
-            // without the turn, at a read's time.
-            if (slot.sidecar.is_mutation and !Mutations.turn_held(server, slot)) {
+            // at a read's time, with no place among the mutations.
+            if (slot.sidecar.is_mutation and !Mutations.queued(server, slot)) {
                 log.mark.warn("ref={x:0>32}: sidecar: the route result names .{s}, a write no " ++
                     "route of the request names", .{
                     slot.reference,
@@ -3500,7 +3536,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             if (slot.sidecar.is_mutation) {
                 sm.commit_batch();
                 if (server.wal) |wal| wal.transaction_committed();
-                sm.mutation_committed(slot.now_ms);
+                sm.mutation_committed(slot.now_us);
             }
             server.session_committed(slot, slot.sidecar.handle_session);
 
@@ -3631,8 +3667,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(slot.sidecar.is_mutation);
             const wal = server.wal orelse return .written;
             const sm = server.state_machine;
-            // Pair: its time was taken with the turn (`turn_take`).
-            assert(slot.now_ms > sm.mutation_last_ms);
+            // Pair: the turn is the first one's (`turn_take`).
+            assert(server.mutation_queue.first().? == server.slot_index(slot));
+            assert(slot.now_us > sm.mutation_committed_us);
             // Pair: every write the parser let through was recorded,
             // none skipped for room, and the entry's body fits.
             assert(record_count == slot.sidecar.handle_write_count);
@@ -3700,8 +3737,17 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert(server.sidecar_bus_wired);
             assert(slot.stage == .execute_route_prefetch);
             assert(slot.msg_set);
-            // Pair: the turn was taken before the first CALL went out.
-            if (slot.sidecar.is_mutation) assert(Mutations.turn_held(server, slot));
+            if (slot.sidecar.is_mutation and !Mutations.turn_take(server, slot)) {
+                // A mutation with an earlier time has not ended: its
+                // rows are not to be read yet. Stay in this stage with
+                // the slot; `Mutations.resume_waiting` re-enters when it
+                // is this one's turn.
+                log.mark.debug("mutation turn: slot waits, slot={d} first={d}", .{
+                    server.slot_index(slot),
+                    server.mutation_queue.first().?,
+                });
+                return false;
+            }
             // Checked whole when the RESULT was read
             // (`declarations_check`): trusted here.
             const data = slot.sidecar.declarations_buf[0..slot.sidecar.declarations_len];
@@ -4144,7 +4190,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // Written or abandoned, this slot's mutation is over.
             // Whoever reset the slot wakes the next
             // (`drain_after_dispatch`, or `tick`).
-            Mutations.turn_release(server, slot);
+            _ = Mutations.leave(server, slot);
             // Pair with `cron_run_end`: a cron's run is reported ended
             // to the schedule before its slot is let go.
             if (slot.kind == .cron) {
@@ -4470,8 +4516,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             // that ended is answered that nothing was applied. Between
             // dispatches a slot on
             // a channel waits for that process's RESULT
-            // (`.route_prefetch_pending`, `.handle_pending`). The other
-            // stages end in the dispatch that began them.
+            // (`.route_prefetch_pending`, `.handle_pending`) or, a
+            // mutation on two round trips with its queries declared,
+            // for the mutation turn (`.execute_route_prefetch`). The
+            // other stages end in the dispatch that began them.
             //
             // Nothing waiting is woken until all of them are reset:
             // cancelling the mutation in flight gives the turn back,
@@ -4486,8 +4534,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     .handle_pending,
                     .route_prefetch_pending,
                     => {},
+                    .execute_route_prefetch => {
+                        assert(slot.sidecar.is_mutation);
+                        assert(!Mutations.turn_held(server, slot));
+                    },
                     .route,
-                    .execute_route_prefetch,
                     .prefetch,
                     .handle,
                     .execute_writes,
@@ -4597,12 +4648,31 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// Answer every request that has waited past its deadline
         /// (`constants.request_deadline_ms`) before its last CALL was
         /// sent, nothing applied: a connection waiting for a slot or a
-        /// sidecar's handshake, and one waiting for the mutation turn. A
-        /// request whose CALL is out is bounded by the CALL's own limit.
+        /// sidecar's handshake, one waiting to join the mutations' queue,
+        /// and a two-trip mutation's slot waiting for the turn after its
+        /// route. A request whose CALL is out is bounded by the CALL's
+        /// own limit.
         fn request_deadline_check(server: *Server) void {
             assert(!server.commit_dispatch_entered);
             server.waiting_expire(&server.suspended_head, &server.suspended_tail);
             server.waiting_expire(&server.mutation_waiting_head, &server.mutation_waiting_tail);
+            for (server.pipeline_slots) |*slot| {
+                if (slot.stage != .execute_route_prefetch) continue;
+                // A submitted operation waits for the turn too: it has
+                // no client to answer, and its worker's dispatch waits.
+                if (slot.kind != .request) continue;
+                const conn = slot.connection.?;
+                if (!server.deadline_passed(conn)) continue;
+                log.mark.warn("ref={x:0>32}: request deadline: waited {d} ticks for the " ++
+                    "mutation turn after its route, op={s}", .{
+                    slot.reference,
+                    server.tick_count -% conn.dispatched_tick,
+                    @tagName(slot.sidecar.operation),
+                });
+                server.cancel_slot(slot, .out_of_dispatch, .nothing_applied, .{
+                    .cause = .request_deadline,
+                });
+            }
         }
 
         fn deadline_passed(server: *const Server, conn: *const Connection) bool {
@@ -4672,6 +4742,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             server.tracer.gauge(.connections_ready, connections_ready);
             server.tracer.gauge(.connections_sending, connections_sending);
             server.tracer.gauge(.streams_open, server.live.open_count());
+            server.tracer.gauge(
+                .mutation_time_ahead_us,
+                server.state_machine.mutation_ahead_us(),
+            );
 
             server.tracer.emit_metrics();
         }
@@ -4861,7 +4935,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                 if (slot.stage != .idle) {
                     active_slots += 1;
                     // Pair: set where the operation took the slot.
-                    assert(slot.now_ms > 0);
+                    assert(slot.now_us > 0);
                     assert(slot.reference != 0);
                     server.invariants_slot_kind(slot);
                     if (slot.kind == .cron) cron_slots += 1;
@@ -4878,7 +4952,8 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
                     assert(slot.cache == null);
                     assert(slot.identity == null);
                     assert(slot.pending_since == 0);
-                    assert(slot.now_ms == 0);
+                    assert(slot.now_us == 0);
+                    assert(!slot.mutation_waited);
                     assert(slot.reads_counter == null);
                 }
             }
@@ -4889,21 +4964,7 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             assert((cron_slots == 1) == (server.cron_schedule.running != null));
             server.cron_schedule.invariants();
 
-            // The mutation turn is held by a slot with a request in it,
-            // and a sidecar mutation in flight holds it.
-            if (server.mutation_turn) |holder| {
-                assert(holder < pipeline_slots_max);
-                assert(server.pipeline_slots[holder].stage != .idle);
-            }
-            for (server.pipeline_slots, 0..) |*slot, slot_idx| {
-                if (!slot.sidecar.is_mutation) continue;
-                switch (slot.stage) {
-                    .route_prefetch_pending, .handle_pending, .execute_writes => {
-                        assert(server.mutation_turn.? == slot_idx);
-                    },
-                    else => {},
-                }
-            }
+            Mutations.invariants(server);
             assert((server.mutation_waiting_head == null) ==
                 (server.mutation_waiting_tail == null));
 

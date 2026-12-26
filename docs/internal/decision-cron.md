@@ -172,8 +172,8 @@ reviews changed:
   schedule compares only ticks elapsed between calls, far below half
   the range.
 - **The run's time** is the operation's like any other's
-  (`decision-operation-time.md`): a run that writes has a time after
-  every mutation before it, and one that only reads has the clock's,
+  (`decision-operation-time.md`): a run that writes has a `now_us` after
+  every mutation's before it, and one that only reads has the clock's,
   which can be earlier than the last run's if the clock was set back.
 
 ## Deferred

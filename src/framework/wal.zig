@@ -42,7 +42,7 @@
 //!   [u128 parent]         previous entry's checksum (hash chain)
 //!   [u64 op]              sequential counter
 //!   [i64 timestamp]       seconds since the epoch: the operation's time
-//!                         (`PipelineSlot.now_ms`), which never goes back
+//!                         (`PipelineSlot.now_us`), which never goes back
 //!                         from one mutation to the next, or the server's
 //!                         clock for a dispatch's end it records itself
 //!   [u64 completes_op]    dispatch op this entry resolves (0 = none)
@@ -1921,7 +1921,7 @@ pub fn WalType(comptime Operation: type) type {
             assert(hdr.migration == 0);
             hdr.migration = wal.migration;
             // Pair: `StateMachine.mutation_committed` asserts the same of
-            // the times in milliseconds, strictly.
+            // the times in microseconds, strictly.
             if (hdr.of_mutation()) assert(hdr.timestamp >= wal.mutation_timestamp_s);
             if (revoke) |cutoff| {
                 assert(hdr.entry_flags == .normal or hdr.entry_flags.in_transaction());
