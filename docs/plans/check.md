@@ -51,24 +51,30 @@ WHERE b.payment_status = 'paid' AND a.payment_status != 'paid';
 Left out for now: a table of the workers' runs for rules to read
 (`check_runs`), a check of who owns a row, a ban on ids of all zeros.
 
-## Open: what a rule can see, and when it is run
+## Whose the business rules are
 
-Asked by the owner, 2026-12-26: is running the rules after every step
-right? Held against the eight bugs of the test below, by reading, not by
-running:
+The owner, 2026-12-26: an application's business logic is not the
+framework's. The framework gives correctness primitives, and developers
+compose them inside their own business rules:
 
-- Running them after every commit is right for rules about what must
-  always hold: a later write can hide a bug (an edit sets the stock a bad
-  transfer broke), and the request that broke the rule is known.
-- It is wrong for what must hold in the end ("no payment is left
-  charging"). Those need to run once, after the quiet end.
-- The tables and `before.` show three of the eight (a finished order
-  cancelled, a total that ignores quantity, orphaned members). Four more
-  need the request too: which action, its answer, who asked, with what.
-  The eighth, a valid request refused, commits nothing.
+- `assert` in a handler: what must be true here.
+- `CHECK`, `UNIQUE`, `REFERENCES` in the schema: what a row may be.
+- `.expectRows(n)`: how many rows a write changes.
+- Statuses, every one of which has an answer: the build holds it.
 
-Proposed, not ruled: a one-row table, `step`, with the request just
-answered, and a second kind of rule for the end of a run.
+They stand in the handlers and the schema, in production too. `check`
+adds no rule of its own to them. It sends the requests, crashes and
+retries nobody thought of until one of them fires, then shows the
+shortest way there. It never knows what a rule means.
+
+So a rule sees tables only. A table with the request in it (`step`) and
+rules for the end of a run were proposed and dropped: a rule about what
+one action should do is that handler written twice, and its place is an
+`assert` in the handler.
+
+Open, for the owner: whether `rules.sql` belongs in the first release, or
+waits until a real application has a rule none of the primitives can hold
+(a total across rows, a step from one state to another).
 
 ## Order
 
@@ -81,7 +87,7 @@ answered, and a second kind of rule for the end of a run.
       the shop), carried by the CLI.
 - [ ] The first version: the driver, the framework's own findings, the
       report of what was reached, shortening, kept runs.
-- [ ] `rules.sql`, then `before.` (and `step`, if ruled).
+- [ ] `rules.sql`, then `before.`.
 - [ ] Runs that keep going until stopped.
 - [ ] Workers' ends, a crash and the request sent again, the quiet end.
 
