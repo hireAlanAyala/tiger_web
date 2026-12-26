@@ -239,6 +239,9 @@ reproduces. Neither replaces the other.
 
 ### 4. Simulating the application
 
+**Now `docs/plans/check.md`** (2026-12-26): the design, the owner's
+rulings and the order. What follows is what led to it.
+
 **The next big gap (owner, 2026-12-25), under the principle in
 `docs/internal/decision-correctness-tools.md`, and the next most
 important thing to build (owner, 2026-12-25, later that day), ahead of
@@ -760,8 +763,9 @@ the need. Phase 4 above (the simulator) stays as planned, not begun.
 - From the example's bugs (above, "Where each suggestion stands"):
   decided 2026-12-12 for the correctness fixes and the worker's
   outcome. Open: whether the build check on renders is tried; whether
-  the build may run Node for TypeScript's parser; what a handler sees
-  when a request has no id.
+  the build may run Node for TypeScript's parser. What a handler sees
+  when a request has no id is answered: `ctx.id` is `null` (owner,
+  2026-12-26).
 - Whether production keeps failure records, how many, for how long, and
   what of a request's data may be kept.
 - Whether `writes:` is still the design.

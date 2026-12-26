@@ -223,7 +223,11 @@ adds anything):
   build, so that no two operations can match one request. A route's
   code no longer chooses among operations, and the server's reroute
   (guess an operation, let its route decline, try another) goes away.
-- Nothing defaults in silence: not the all-zero id for a missing one,
+  **Where two addresses match, fixed text wins over a parameter**
+  (owner, 2026-12-26): `/products/new` before `/products/:id`. Two that
+  neither wins are an error of the build.
+- Nothing defaults in silence: not the all-zero id for a missing one
+  (**`ctx.id` is then `null`**, owner, 2026-12-26),
   not the request's raw body passed on when a route gives none, not an
   id that does not parse turned into a refusal without a word.
 - Under `dev`, a refused request is visible: which route refused it,
@@ -446,9 +450,10 @@ Where the chat and the review differed and the owner's approval does
 not reach, the review's answer stands: SQL built at run time is
 refused (the chat would have kept it).
 
-The session's reading, to be confirmed: the required limit is a number
-written in the SQL, not a parameter; and a list that reaches its limit
-is what the developer asked for, not a failure.
+**Confirmed by the owner, 2026-12-26:** the required limit is a number
+written in the SQL, not a parameter. The session's reading, with it: a
+list that reaches its limit is what the developer asked for, not a
+failure.
 
 ### The chat's view (2026-12-13)
 
@@ -1328,8 +1333,8 @@ goes forward, nor the development key.
 
 ### Owed
 
-- Rulings 2, 3 and 5; and of ruling 4 the locale, which is not
-  decided. **UTC built 2026-12-25** (`ambientInstall`, `ambient.ts`):
+- Rulings 2, 3 and 5; and of ruling 4 the locale: **`en_US`, whatever
+  the machine has** (owner, 2026-12-26). **UTC built 2026-12-25** (`ambientInstall`, `ambient.ts`):
   the sidecar, the worker processes and replay.
 - Ruling 1 is built (2026-12-25): `docs/internal/decision-database.md`,
   "A handler's SQL asks for no time and no randomness". The clock fails
