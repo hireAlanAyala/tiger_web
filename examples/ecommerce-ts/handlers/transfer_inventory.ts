@@ -4,6 +4,7 @@ import type { RouteRequest, RouteResult, PrefetchContext, PrefetchDb, HandleCont
 // match POST /products/:id/transfer-inventory/:sub_id
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
+  if (parsed === null) return null;
   const quantity = parsed.quantity;
   if (!Number.isSafeInteger(quantity) || quantity <= 0) return null;
   return {

@@ -22,6 +22,7 @@ const hex32 = /^[0-9a-f]{32}$/;
 // match POST /orders
 export function route(req: RouteRequest): RouteResult | null {
   const parsed = JSON.parse(req.body || "{}");
+  if (parsed === null) return null;
   const id = String(parsed.id || "");
   if (!hex32.test(id)) return null;
   if (!Array.isArray(parsed.items) || parsed.items.length === 0) return null;
@@ -52,8 +53,9 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
   const items = ctx.data.items as Array<{ product_id: string; quantity: number }>;
   const ids = JSON.stringify(items.map(it => it.product_id));
   return {
+    existing: db.query("SELECT id FROM orders WHERE id = ?1", ctx.id),
     products: db.queryAll(
-      "SELECT id, name, description, price_cents, inventory, version, active FROM products WHERE id IN (SELECT value FROM json_each(?1))",
+      "SELECT id, name, price_cents, inventory, active FROM products WHERE id IN (SELECT value FROM json_each(?1))",
       ids,
     ),
   };
@@ -64,6 +66,9 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
   const items = ctx.data.items as Array<{ product_id: string; quantity: number }>;
   const products = (ctx.prefetched as any).products as Array<any>;
   if (items.length > order_products_max) return "too_many_products";
+  // Sent twice, or an id another order has. Whoever asks is told no more
+  // than that: the order may be someone else's (get_order.ts).
+  if (ctx.prefetched.existing) return "order_exists";
 
   // Build a lookup from id (hex string) to product row. The ecommerce-ts
   // schema stores `id BLOB(16)` but parameters bind as text, so SQLite
@@ -90,6 +95,9 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
     if (product.inventory < item.quantity) return "insufficient_inventory";
     total += product.price_cents * item.quantity;
   }
+  // Past 2^53 JavaScript no longer holds every whole number, and the
+  // total would not be exactly what is charged.
+  if (total > Number.MAX_SAFE_INTEGER) return "total_too_large";
 
   // Take the stock, relative to what the product holds: the check above
   // answers a user who asks for too much; the schema's
@@ -139,8 +147,10 @@ export function handle(ctx: HandleContext, db: WriteDb): string {
 export function render(ctx: RenderContext, page: Page): void {
   switch (ctx.status) {
     case "ok": page.html("<div>Order created</div>"); return;
+    case "order_exists": page.html('<div class="error">This order has already been placed</div>'); return;
     case "not_found": page.html('<div class="error">Product not found</div>'); return;
     case "insufficient_inventory": page.html('<div class="error">Insufficient inventory</div>'); return;
+    case "total_too_large": page.html('<div class="error">The order\'s total is too large</div>'); return;
     case "too_many_products": page.html(`<div class="error">An order holds at most ${order_products_max} products</div>`); return;
   }
   throw new Error("unreachable: " + ctx.status);

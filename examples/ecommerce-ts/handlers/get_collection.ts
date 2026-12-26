@@ -16,6 +16,7 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 // [handle] .get_collection
 export function handle(ctx: HandleContext): string {
   if (!ctx.prefetched.collection) return "not_found";
+  if (!ctx.prefetched.collection.active) return "not_found";
   return "ok";
 }
 

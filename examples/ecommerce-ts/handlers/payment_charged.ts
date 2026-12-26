@@ -14,7 +14,9 @@ export function prefetch(ctx: PrefetchContext, db: PrefetchDb) {
 // The order as it is now, after whatever happened while the worker
 // ran. Only an order still waiting for its charge is marked: `charging`,
 // or `unknown` (an earlier attempt that did not answer, whose retry this
-// is). Anything else was decided since, and is left as it is.
+// is). Anything else was decided since, and is left as it is. The order is
+// still pending: while its payment is either, it cannot be cancelled or
+// fail (cancel_order.ts, complete_order.ts).
 
 // [handle] .payment_charged
 export function handle(ctx: HandleContext, db: WriteDb): string {

@@ -1404,8 +1404,8 @@ pub const SimSidecar = struct {
 
     /// The TypeScript example's list and search (`handlers/list_products.ts`):
     /// its prefetch's one query and the name it is returned under.
-    const search_sql = "SELECT id, name, description, price_cents, inventory, version, " ++
-        "active FROM products WHERE ?1 = '' OR (active = 1 AND name LIKE '%' || ?1 || '%') " ++
+    const search_sql = "SELECT id, name, price_cents, inventory, version " ++
+        "FROM products WHERE active = 1 AND (?1 = '' OR name LIKE '%' || ?1 || '%') " ++
         "ORDER BY id LIMIT 50";
     const search_key = "products";
 

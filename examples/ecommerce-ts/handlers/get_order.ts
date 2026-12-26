@@ -6,7 +6,8 @@ import { price } from "./money.js";
 // when the order changes. The order is charged after it is placed (the
 // charge_payment worker), so a page opened at once shows "charging",
 // and then "paid" with no reload. A payment that ends `unknown` or
-// `declined` shows a button to try it again (`retry_button`).
+// `declined` shows a button to try it again (`retry_button`), while the
+// order is pending.
 //
 // `// live` is all the handler says. The page's script opens the
 // stream itself when the page loads, and the server keeps that request
@@ -55,7 +56,7 @@ export function render(ctx: RenderContext, page: Page): void {
         (o.payment_status ? ` &mdash; payment: ${o.payment_status}` : ``) +
         (o.charge_id ? ` (${o.charge_id})` : ``) +
         (o.email_status ? ` &mdash; email: ${o.email_status}` : ``) +
-        `</div>` + retry_button(o.payment_status)));
+        `</div>` + retry_button(o.status, o.payment_status)));
       return;
     }
     case "not_found":
@@ -69,12 +70,14 @@ export function render(ctx: RenderContext, page: Page): void {
 // or the provider declined (payment_declined.ts) is tried again by a
 // person: this button calls retry_payment.ts, which dispatches the
 // charge again. The stream then sends the page with the payment
-// `charging`, and no button.
+// `charging`, and no button. An order no longer pending is not charged
+// again, and has none.
 //
 // The button is disabled while its call is in flight, so one page
 // does not send a second retry over the first; a second page's retry
 // is refused by the server (`not_retryable`: the payment is charging).
-function retry_button(payment_status: string): string {
+function retry_button(status: string, payment_status: string): string {
+  if (status !== "pending") return ``;
   if (payment_status !== "unknown" && payment_status !== "declined") return ``;
   return `<div id="retry-payment"><button onclick="retry()" disabled="{{retrying}}">` +
     `Try the payment again</button></div>`;
