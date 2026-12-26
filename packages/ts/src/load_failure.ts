@@ -463,13 +463,23 @@ function placeLines(place: Place, project: string): string[] {
 }
 
 /** Whether the build rewrote this line of the copy at `path`: it is not
- *  the line of the project's own file, and that file was not saved since.
- *  One that is not there (a server's image may not hold it) tells
- *  nothing: the copy's line is shown. */
+ *  the line of the project's own file, which has as many lines as the
+ *  copy (the build keeps every line where it was: `rewrite`,
+ *  src/client_build.zig) and was not saved since. One that is not there
+ *  (a server's image may not hold it) tells nothing: the copy's line is
+ *  shown. Nor does one with another count of lines, which was saved
+ *  since, whatever its time says: a save in place can be read empty with
+ *  the time it had before (seen on Linux's ext4, which sets a truncation's
+ *  size before its time). Taken for a rewritten line, the same failure
+ *  read otherwise as a fix was saved, and was said again. */
 function rewritten(path: string, own: string, line: number): boolean {
-  const lineOf = (file: string) => textOf(file)?.split("\n")[line - 1];
+  const copy = textOf(path)?.split("\n");
+  const project = textOf(own)?.split("\n");
+  if (copy === undefined || project === undefined) return false;
+  if (project.length !== copy.length) return false;
   try {
-    return lineOf(path) !== lineOf(own) && statSync(own).mtimeMs <= statSync(path).mtimeMs;
+    return copy[line - 1] !== project[line - 1] &&
+      statSync(own).mtimeMs <= statSync(path).mtimeMs;
   } catch {
     return false;
   }

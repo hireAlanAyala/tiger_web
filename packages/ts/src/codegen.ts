@@ -26,7 +26,7 @@
 // dispatch.ts). Every string the manifest gives is written as
 // JSON.stringify writes it.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 // The keys of the phases table, in the order it lists them, and the
 // ones each kind of operation has: the ones the sidecar reads it by.
@@ -104,11 +104,25 @@ function manifestRead(manifestPath: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-/** `text` written to `path`: a setup error when it cannot be. */
+/** `text` written to `path` in one step: beside it (`<path>.next`), then
+ *  renamed over it, as the build puts the copy of the handlers in place
+ *  (`swap`, src/annotation_client.zig). The processes that load it are
+ *  started again while a build runs (`tiger-web dev`, a process that
+ *  failed to start, after its backoff): each finds the module the last
+ *  build wrote or this one, whole. Written in place, one that read it
+ *  between its truncation and its bytes loaded it empty, and failed for
+ *  that, another reason, said as one. A setup error when it cannot be. */
 function outputWrite(path: string, text: string): void {
+  const next = `${path}.next`;
   try {
-    writeFileSync(path, text);
+    writeFileSync(next, text);
+    renameSync(next, path);
   } catch (error) {
+    try {
+      rmSync(next, { force: true });
+    } catch {
+      // The error said is the write's.
+    }
     throw new CodegenSetupError(`cannot write ${path}: ${fileSystemReason(error, true)}. ` +
       `Check that its directory exists and can be written. ${buildLineHelp}`);
   }

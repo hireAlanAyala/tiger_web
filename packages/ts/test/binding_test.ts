@@ -10,7 +10,8 @@
 // Run: npx tsx packages/ts/test/binding_test.ts
 
 import {
-  existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync,
+  closeSync, existsSync, mkdtempSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1247,7 +1248,21 @@ export function page(ctx, page) { page.html(""); }
     ]),
   });
   const text = readFileSync(codegen(project), "utf-8");
+  // Generated again, of another build, while a process reads it: the
+  // module it opened is whole and as it was (written in place, it would
+  // be emptied under the reader, then filled with the other), the path
+  // the other's, and nothing is left beside it.
+  const reader = openSync(join(project, "tigerweb/handlers.generated.ts"), "r");
+  const manifestPath = join(project, "tigerweb/manifest.json");
+  writeFileSync(manifestPath, readFileSync(manifestPath, "utf-8")
+    .replace(buildDigestText, "00000000000000000000000000000002"));
+  const other = readFileSync(codegen(project), "utf-8");
+  const read = readFileSync(reader, "utf-8");
+  closeSync(reader);
+  const left = existsSync(join(project, "tigerweb/handlers.generated.ts.next"));
   rmSync(project, { recursive: true });
+  check("generated again as it is read: the reader's module whole and as it was",
+    read === text && other !== text && other.endsWith("0002n;\n") && !left, read.slice(0, 200));
   // The project's src/, from its tigerweb/. Built, so that tidy's check
   // of relative imports does not read it as one of this file's.
   const src = [".."].concat("src").join("/");

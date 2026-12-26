@@ -225,6 +225,17 @@ console.log("the project's file is not the copy's:");
   check("saved since the build: what was loaded", saved === said({ source }) &&
     saved.includes('5 | throw new Error("x");\n'), saved);
 
+  // A save in place, read between its truncation and its time: empty,
+  // as old as it was. Not a line the build rewrote.
+  const saving = said({
+    source,
+    after: (project) => {
+      writeFileSync(join(project, "src/a.ts"), "");
+      utimesSync(join(project, "src/a.ts"), 1, 1);
+    },
+  });
+  check("being saved: what was loaded", saving === said({ source }), saving);
+
   const alone = said({
     source: `${above}throw new Error("x");\n`,
     after: (project) => rmSync(join(project, "src"), { recursive: true }),
