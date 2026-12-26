@@ -47,6 +47,12 @@ const posix = std.posix;
 /// written before the program's file is read.
 pub const write_max_s = 5;
 
+/// The bound a test's child runs with. Only a test can change it, to
+/// look at a whole trace on a machine of any speed: outside a test
+/// binary there is nothing here to set.
+pub var write_max_tests_s: if (builtin.is_test) u32 else void =
+    if (builtin.is_test) write_max_s else {};
+
 /// The deepest stack the server has is about 25. What is past the bound
 /// is not written.
 pub const frames_max = 64;
@@ -69,7 +75,7 @@ fn panicked(message: []const u8, first_address: ?usize) noreturn {
     var stack: Stack = .{};
     stack.walk(@frameAddress());
     stack.start_at(first_address orelse @returnAddress());
-    stack.write(stderr) catch {};
+    stack.write_or_say(stderr);
     posix.abort();
 }
 
@@ -99,7 +105,7 @@ pub fn write_start(message: []const u8) void {
         std.os.linux.sigaddset(&mask, posix.SIG.ALRM);
         posix.sigprocmask(posix.SIG.UNBLOCK, &mask, null);
     }
-    _ = alarm(write_max_s);
+    _ = alarm(if (builtin.is_test) write_max_tests_s else write_max_s);
 }
 
 /// Not the signal's default action: that would end the program as if by
@@ -141,6 +147,13 @@ pub const Stack = struct {
     fn start_at(stack: *Stack, address: usize) void {
         const addresses = stack.addresses[0..stack.count];
         stack.first = std.mem.indexOfScalar(usize, addresses, address) orelse 0;
+    }
+
+    /// A trace that ends early with no such line was cut by the bound.
+    fn write_or_say(stack: *const Stack, stderr: anytype) void {
+        stack.write(stderr) catch |err| {
+            stderr.print("the trace could not be written: {s}\n", .{@errorName(err)}) catch {};
+        };
     }
 
     /// The addresses first, which needs nothing but the write; then
@@ -218,6 +231,6 @@ fn faulted(
         else => comptime unreachable,
     };
     stack.walk(frame);
-    stack.write(stderr) catch {};
+    stack.write_or_say(stderr);
     posix.abort();
 }

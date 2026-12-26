@@ -125,18 +125,20 @@ test "start: a process the server starts has none of its descriptors, and dies w
     }
     // The shell's descriptors and what each is, listed by a program
     // it starts (`ls` of the shell's `/proc` entry: the shell listing
-    // itself opens descriptors to do it, and lists those); written
-    // whole, then renamed, so the test never reads half. Then it
-    // stays, as a sidecar does.
+    // itself opens descriptors to do it, and lists those). The list is
+    // written from a subshell: to write one command's output to a file
+    // dash points its own there, and keeps the one it had at another
+    // number meanwhile, which the list would show. Written whole, then
+    // renamed, so the test never reads half. Then the shell stays, as a
+    // sidecar does.
     try std.fs.cwd().writeFile(.{ .sub_path = script, .data = try shell.fmt(
         \\if [ ! -e {s} ]; then
-        \\  echo "pid $$" > {s}.part
-        \\  ls -l /proc/$$/fd >> {s}.part
+        \\  (exec > {s}.part; echo "pid $$"; exec ls -l /proc/$$/fd)
         \\  mv {s}.part {s}
         \\fi
         \\exec sleep 600
         \\
-    , .{ listed, listed, listed, listed, listed }) });
+    , .{ listed, listed, listed, listed }) });
 
     var port_buffer: [6]u8 = undefined;
     const spawned = try shell.spawn_server_read_port(
@@ -180,10 +182,8 @@ test "start: a process the server starts has none of its descriptors, and dies w
         count += 1;
         // Its input, output and error: the server gives it those.
         if (number <= 2) continue;
-        // The shell's own: the script it reads, the file it writes.
-        if (std.mem.indexOf(u8, target, "tiger-web-int-fds-") != null and
-            !std.mem.endsWith(u8, target, ".db") and
-            std.mem.indexOf(u8, target, ".db") == null) continue;
+        // The shell's own: the script it reads.
+        if (std.mem.endsWith(u8, target, script[2..])) continue;
         std.debug.print("the started process was given descriptor {d}: {s}\nall:\n{s}", .{
             number,
             target,
@@ -1053,6 +1053,9 @@ test "start: a server that faults stops, says where, and lets go of its database
         try std.testing.expectEqual(std.process.Child.Term{ .Signal = std.posix.SIG.ABRT }, term);
         // `panic.zig`'s words, not those of Zig's own handler.
         try std.testing.expect(std.mem.indexOf(u8, said, ": segmentation fault at") != null);
-        try std.testing.expect(std.mem.indexOf(u8, said, " in server_run (") != null);
+        // Where, by its addresses. Their functions come after, and the
+        // bound may cut them on a slow machine: `panic_test.zig`, which
+        // can give more time, reads those.
+        try std.testing.expect(std.mem.indexOf(u8, said, "\nstack: 0x") != null);
     }
 }

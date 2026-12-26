@@ -82,6 +82,9 @@ in its `build.zig`). A user's server keeps its debug information, because
 the trace is how a failure in production is found.
 
 A panic or a fault while one is written says so in a line and aborts.
+A trace that could not be written, for one because the program's file
+could not be read, says that in a line too: one that ends early without
+it was cut by the bound.
 
 ## While it is dying
 
@@ -96,6 +99,23 @@ The server, the CLI, the fuzzers and `tiger-replay`. A test binary's root
 file is Zig's test runner, so its panics are Zig's: on arm64 a failing
 assertion in a test can still write without end. CI's `test-arm64` has a
 time limit for that. A test whose child is to stop bounds its wait.
+
+`tiger-web dev` reads a server that ended by SIGABRT as exit code 134. The
+exit code by which a development server says that it stopped at an
+assertion (`failure_record.assertion_stop_exit_code`) is an ordinary exit
+and passes nothing here.
+
+## What the tests hold it to
+
+The tests of the bound run with the server's five seconds. The tests of
+what a trace says give it 120 (`write_max_tests_s`, which only a test
+binary has): the bound is meant to cut a trace on a slow machine, so a
+test that wants all of one within it fails on such a machine. The first
+to do so was CI's coverage run. kcov writes its report every five seconds
+(`--output-interval`), and a process it traces that stops meanwhile waits
+until it is written: 4 to 5 s on a workstation, where the trace takes
+0.05 s, and longer on CI. The integration test, of a real server with
+the real bound, asks for the addresses and not for the functions.
 
 ## When Zig is upgraded
 

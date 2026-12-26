@@ -18,10 +18,23 @@ const Stop = enum {
     nobody_reads,
     lock_held,
     lock_needed,
+
+    /// What the child's panic is given. A test of the bound has the
+    /// server's own. A test of what is written has more: the server's
+    /// may cut a trace on a slow machine, as it is meant to, and no
+    /// test can be sure of a machine. Under kcov on CI's one was cut:
+    /// kcov writes its report every five seconds, and what it traces
+    /// waits meanwhile (4 s on a workstation).
+    fn write_max_s(how: Stop) u32 {
+        return switch (how) {
+            .nobody_reads, .lock_needed => panic_bounded.write_max_s,
+            .panics, .faults, .panics_twice, .stack_broken, .lock_held => 120,
+        };
+    }
 };
 
-/// The most a child is given: the bound under test, and a busy machine.
-const child_max_ms = (panic_bounded.write_max_s + 25) * std.time.ms_per_s;
+/// The most a child is given past its bound, on a busy machine.
+const child_late_max_s = 25;
 
 /// A child stopped by the bound took it, less what a clock may be off.
 const bound_ms_min = panic_bounded.write_max_s * std.time.ms_per_s - 100;
@@ -31,8 +44,17 @@ const Stopped = struct {
     ms: u64,
     said: []const u8,
 
+    fn print(stopped: *const Stopped) void {
+        const head = stopped.said[0..@min(stopped.said.len, 8192)];
+        std.debug.print("status {d} after {d} ms, said:\n{s}\n", .{
+            stopped.status,
+            stopped.ms,
+            head,
+        });
+    }
+
     fn aborted(stopped: *const Stopped) !void {
-        errdefer std.debug.print("status {d}: {s}\n", .{ stopped.status, stopped.said });
+        errdefer stopped.print();
         try testing.expect(posix.W.IFSIGNALED(stopped.status));
         try testing.expectEqual(@as(u32, posix.SIG.ABRT), posix.W.TERMSIG(stopped.status));
     }
@@ -42,6 +64,7 @@ fn stop(how: Stop, buffer: []u8) !Stopped {
     const pipe = try posix.pipe2(.{ .NONBLOCK = true });
     defer posix.close(pipe[0]);
 
+    const child_max_ms = (how.write_max_s() + child_late_max_s) * std.time.ms_per_s;
     var timer = try std.time.Timer.start();
     const child = try posix.fork();
     if (child == 0) child_run(how, pipe[1]);
@@ -50,11 +73,15 @@ fn stop(how: Stop, buffer: []u8) !Stopped {
     var said: usize = 0;
     var status: ?u32 = null;
     while (status == null) {
-        if (timer.read() > child_max_ms * std.time.ns_per_ms) {
+        if (timer.read() > @as(u64, child_max_ms) * std.time.ns_per_ms) {
             try posix.kill(child, posix.SIG.KILL);
             _ = posix.waitpid(child, 0);
             const head = buffer[0..@min(said, 4096)];
-            std.debug.print("{s}: it did not stop, and said:\n{s}\n", .{ @tagName(how), head });
+            std.debug.print("{s}: it did not stop in {d} ms, and said:\n{s}\n", .{
+                @tagName(how),
+                child_max_ms,
+                head,
+            });
             return error.ChildDidNotStop;
         }
         // What does not fit is read and let go: a child that waited for
@@ -100,6 +127,7 @@ fn child_prepare(how: Stop, stderr: posix.fd_t) !void {
     const flags = try posix.fcntl(posix.STDERR_FILENO, posix.F.GETFL, 0);
     const nonblock: u32 = @bitCast(posix.O{ .NONBLOCK = true });
     _ = try posix.fcntl(posix.STDERR_FILENO, posix.F.SETFL, flags & ~@as(usize, nonblock));
+    panic_bounded.write_max_tests_s = how.write_max_s();
     panic_bounded.faults_install();
     if (how == .lock_held or how == .lock_needed) {
         const holder = try std.Thread.spawn(.{}, lock_hold, .{});
@@ -156,8 +184,9 @@ noinline fn inner(how: Stop, count: u32) void {
 }
 
 /// The words, then the two functions, the inner first and each once.
-fn trace_expect(said: []const u8, words: []const u8) !void {
-    errdefer std.debug.print("said:\n{s}\n", .{said[0..@min(said.len, 8192)]});
+fn trace_expect(stopped: *const Stopped, words: []const u8) !void {
+    errdefer stopped.print();
+    const said = stopped.said;
     // This handler's own, whole: a panic in it would be written by Zig's,
     // which is this binary's, and name the functions too.
     try testing.expect(std.mem.startsWith(u8, said, "thread "));
@@ -176,7 +205,7 @@ test "panic: it stops, and names the functions it was called through" {
     var buffer: [64 * 1024]u8 = undefined;
     const stopped = try stop(.panics, &buffer);
     try stopped.aborted();
-    try trace_expect(stopped.said, "panic: the words\n");
+    try trace_expect(&stopped, "panic: the words\n");
 }
 
 test "panic: a fault stops, and names the functions it was called through" {
@@ -184,7 +213,7 @@ test "panic: a fault stops, and names the functions it was called through" {
     var buffer: [64 * 1024]u8 = undefined;
     const stopped = try stop(.faults, &buffer);
     try stopped.aborted();
-    try trace_expect(stopped.said, "segmentation fault at address 0x0\n");
+    try trace_expect(&stopped, "segmentation fault at address 0x0\n");
 }
 
 test "panic: one while one is written is said in a line, and stops" {
@@ -193,10 +222,12 @@ test "panic: one while one is written is said in a line, and stops" {
     var buffer: [64 * 1024]u8 = undefined;
     const twice = try stop(.panics_twice, &buffer);
     try twice.aborted();
+    errdefer twice.print();
     try testing.expectEqualStrings(line ++ "the words\n", twice.said);
 
     const broken = try stop(.stack_broken, &buffer);
     try broken.aborted();
+    errdefer broken.print();
     try testing.expect(std.mem.indexOf(u8, broken.said, "panic: the words\n") != null);
     try testing.expect(std.mem.endsWith(u8, broken.said, line ++ "segmentation fault\n"));
 }
@@ -206,6 +237,7 @@ test "panic: with nobody reading what it writes, the bound stops it" {
     var buffer: [64 * 1024]u8 = undefined;
     const stopped = try stop(.nobody_reads, &buffer);
     try stopped.aborted();
+    errdefer stopped.print();
     // By the bound, and no sooner: it did wait.
     try testing.expect(stopped.ms >= bound_ms_min);
 }
@@ -215,10 +247,11 @@ test "panic: a lock another thread holds does not keep it, and the bound stops o
     var buffer: [64 * 1024]u8 = undefined;
     const held = try stop(.lock_held, &buffer);
     try held.aborted();
-    try trace_expect(held.said, "panic: the words\n");
+    try trace_expect(&held, "panic: the words\n");
 
     const needed = try stop(.lock_needed, &buffer);
     try needed.aborted();
+    errdefer needed.print();
     try testing.expectEqualStrings("", needed.said);
     try testing.expect(needed.ms >= bound_ms_min);
 }
