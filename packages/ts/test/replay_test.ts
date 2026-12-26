@@ -25,7 +25,7 @@ import { callFrameRead, replayAnswer, replayHello, replay_fd_variable } from "..
 import { handlersFingerprint } from "../src/fingerprint.ts";
 import {
   buildCallFrame, operation_context_size, ProcessRole, protocol_version, registryChecksum,
-  ResultFlag,
+  FailureClass, ResultFlag,
 } from "../src/protocol_generated.ts";
 
 let failed = 0;
@@ -162,8 +162,9 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
   reports.length = 0;
   const answer = sidecarDispatch(registry, report);
   const result = replayAnswer(answer, callFrame(9n, "thrower", ""));
-  const text = decoder.decode(result.subarray(10));
-  check("a throw is answered with the failure flag", result[9] === ResultFlag.failure);
+  const text = decoder.decode(result.subarray(11));
+  check("a throw is answered with the failure flag, class threw",
+    result[9] === ResultFlag.failure && result[10] === FailureClass.threw);
   check("its text names the phase and the operation", text.startsWith("[handle] .thrower: boom"), text);
   check("the report is given what was thrown", reports.length === 1 &&
     String((reports[0].error as any)?.stack).includes(thisFile), JSON.stringify(reports));
@@ -172,8 +173,8 @@ const report = (reason: string, error: unknown) => { reports.push({ reason, erro
     return frame.subarray(0, buildCallFrame(frame, 10n, "render", new Uint8Array(0)));
   })());
   check("a function no sidecar answers is refused, as the live sidecar refuses it",
-    unknown[9] === ResultFlag.failure &&
-    decoder.decode(unknown.subarray(10)) === "unknown function index -1");
+    unknown[9] === ResultFlag.failure && unknown[10] === FailureClass.call_unreadable &&
+    decoder.decode(unknown.subarray(11)) === "unknown function index -1");
 }
 
 // --- An operation a worker submitted is replayed as the server ran it:

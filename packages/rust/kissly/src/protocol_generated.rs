@@ -29,7 +29,7 @@ pub const SQL_MAX: usize = 4096;
 /// The most writes of one handle.
 pub const WRITES_MAX: usize = 21;
 /// The protocol's version, sent in READY.
-pub const PROTOCOL_VERSION: u16 = 25;
+pub const PROTOCOL_VERSION: u16 = 26;
 /// The bytes of a READY frame.
 pub const READY_FRAME_SIZE: usize = 48;
 /// The most worker dispatches of one handle.
@@ -224,6 +224,51 @@ impl ResultFlag {
             ResultFlag::Failure => "failure",
             ResultFlag::RouteDeclined => "route_declined",
             ResultFlag::Rerouted => "rerouted",
+        }
+    }
+}
+
+/// A failure's class, the first byte of its data (protocol 26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FailureClass {
+    /// `threw`
+    Threw = 1,
+    /// `assertion`
+    Assertion = 2,
+    /// `limit`
+    Limit = 3,
+    /// `call_unreadable`
+    CallUnreadable = 4,
+}
+
+impl FailureClass {
+    /// Every one, in the order the server declares them.
+    pub const ALL: [FailureClass; 4] = [
+        FailureClass::Threw,
+        FailureClass::Assertion,
+        FailureClass::Limit,
+        FailureClass::CallUnreadable,
+    ];
+
+    /// The one whose value is `value`.
+    pub const fn from_value(value: u8) -> Option<FailureClass> {
+        match value {
+            1 => Some(FailureClass::Threw),
+            2 => Some(FailureClass::Assertion),
+            3 => Some(FailureClass::Limit),
+            4 => Some(FailureClass::CallUnreadable),
+            _ => None,
+        }
+    }
+
+    /// Its name in the protocol.
+    pub const fn name(self) -> &'static str {
+        match self {
+            FailureClass::Threw => "threw",
+            FailureClass::Assertion => "assertion",
+            FailureClass::Limit => "limit",
+            FailureClass::CallUnreadable => "call_unreadable",
         }
     }
 }

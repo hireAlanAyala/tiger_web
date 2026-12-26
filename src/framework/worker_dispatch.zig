@@ -142,14 +142,20 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// caller ends the run (`expire_past_deadline`, `stop`).
             timeout_ticks: u32 = 0,
             /// What the RESULT said, when `completed` with
-            /// `run_failure` none or threw: `protocol.WorkerResult`,
+            /// `run_failure` none or failed: `protocol.WorkerResult`,
             /// whose slices are copied here (`result_data`).
             result_kind: ResultKind = .none,
             result_operation: protocol.OperationValue = 0,
             result_id: u128 = 0,
-            /// A named operation's data, or the text the worker threw.
+            /// A named operation's data, or the text of the worker's
+            /// failure.
             result_data: [constants.worker_result_max]u8 = undefined,
             result_len: u16 = 0,
+            /// A failure's class (protocol 26): set exactly when
+            /// `result_kind` is `failed`. Null by default, so that a free
+            /// entry is all zeros and is let go by a memset
+            /// (`src/write_ledger.txt`).
+            result_class: ?protocol.FailureClass = null,
             /// How many queries the worker has been answered: its next
             /// QUERY stands at `turn = g + queries + 1`.
             queries: u8 = 0,
@@ -185,12 +191,13 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             /// nothing any more, so `end_lost` frees the entry at once.
             owner_reaped: bool = false,
 
-            pub const ResultKind = enum(u8) { none, named, threw };
+            pub const ResultKind = enum(u8) { none, named, failed };
 
             pub const RunFailure = enum(u8) {
                 none,
-                /// The worker answered with the failure flag.
-                threw,
+                /// The worker answered with the failure flag, of the
+                /// class `result_class`.
+                failed,
                 /// It asked more than `constants.worker_queries_max`.
                 /// Not an answer: the server ends the run on its own
                 /// word, as at a deadline (`take_cut_short`, `stop`),
@@ -783,7 +790,7 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
             const data: []const u8 = switch (result) {
                 .none => "",
                 .named => |named| named.data,
-                .threw => |text| text,
+                .failed => |failed| failed.text,
             };
             // `parse_worker_result` refuses data over the limit.
             assert(data.len <= constants.worker_result_max);
@@ -795,9 +802,10 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                     entry.result_operation = named.operation;
                     entry.result_id = named.id;
                 },
-                .threw => {
-                    entry.result_kind = .threw;
-                    entry.run_failure = .threw;
+                .failed => |failed| {
+                    entry.result_kind = .failed;
+                    entry.run_failure = .failed;
+                    entry.result_class = failed.class;
                 },
             }
             stdx.copy_disjoint(.exact, u8, entry.result_data[0..data.len], data);
@@ -1139,7 +1147,8 @@ pub fn WorkerDispatchType(comptime max_entries: u8) type {
                             assert(entry.result_len > 0);
                         }
                         if (entry.result_kind == .none) assert(entry.result_len == 0);
-                        if (entry.result_kind == .threw) assert(entry.run_failure == .threw);
+                        if (entry.result_kind == .failed) assert(entry.run_failure == .failed);
+                        assert((entry.result_kind == .failed) == (entry.result_class != null));
                     },
                 }
                 for (self.entries[i + 1 ..]) |*other| {
@@ -1328,7 +1337,7 @@ test "WorkerDispatch: a RESULT naming none, one that threw, and one that is no w
     wd.dispatch(2, "c", "", .{ .op = 3, .index = 0 }, 0x5E00, 10, test_timeout_ticks);
 
     simulate_result(&wd, 0, 1, .success, &.{ 0, 0 }); // operation 0: none.
-    simulate_result(&wd, 1, 2, .failure, "error: card declined");
+    simulate_result(&wd, 1, 2, .failure, "\x02error: card declined"); // class assertion.
     simulate_result(&wd, 2, 3, .success, &.{0}); // cut short.
     wd.poll_completions(&DummyStorage{}, 20);
     wd.invariants();
@@ -1338,8 +1347,9 @@ test "WorkerDispatch: a RESULT naming none, one that threw, and one that is no w
     try testing.expectEqual(TestDispatch.Entry.RunFailure.none, wd.entries[0].run_failure);
     try testing.expectEqual(@as(usize, 0), wd.entries[0].result_data_slice().len);
 
-    try testing.expectEqual(TestDispatch.Entry.ResultKind.threw, wd.entries[1].result_kind);
-    try testing.expectEqual(TestDispatch.Entry.RunFailure.threw, wd.entries[1].run_failure);
+    try testing.expectEqual(TestDispatch.Entry.ResultKind.failed, wd.entries[1].result_kind);
+    try testing.expectEqual(TestDispatch.Entry.RunFailure.failed, wd.entries[1].run_failure);
+    try testing.expectEqual(protocol.FailureClass.assertion, wd.entries[1].result_class.?);
     try testing.expectEqualSlices(u8, "error: card declined", wd.entries[1].result_data_slice());
 
     try testing.expectEqual(EntryState.completed, wd.entries[2].state);
@@ -1927,7 +1937,7 @@ test "WorkerDispatch: a process that ended loses its run; one that finished firs
 
     // An answered run is not lost with its process: its answer is
     // taken as any other.
-    simulate_result(&wd, 1, 2, .failure, "boom");
+    simulate_result(&wd, 1, 2, .failure, "\x01boom");
     wd.poll_completions(&DummyStorage{}, 30);
     try testing.expect(wd.entry_of(test_owner_other) == null);
     try testing.expect(!wd.idle(test_owner_other));

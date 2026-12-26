@@ -162,8 +162,10 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         /// told only that it failed (`failure_page.zig`); the reason is
         /// for whoever runs the server, and this log is where the
         /// reasons of every process are read together. A sidecar's own
-        /// output may go nowhere.
-        pub fn sidecar_failed_log(slot: *const PipelineSlot, text: []const u8) void {
+        /// output may go nowhere. Its class is the cause's, in the
+        /// summary line that follows (`slot_failed`): this line keeps the
+        /// form it had before protocol 26.
+        fn sidecar_failed_log(slot: *const PipelineSlot, text: []const u8) void {
             assert(slot.reference != 0);
             assert(text.len <= protocol.failure_text_max);
             log.mark.warn("ref={x:0>32}: sidecar failed: .{s} ({s}): {}", .{
@@ -172,6 +174,76 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 @tagName(slot.stage),
                 std.zig.fmtEscapes(if (text.len > 0) text else "no reason given"),
             });
+        }
+
+        /// A RESULT with the failure flag, to a request region's CALL:
+        /// why its slot is given up on. Its data is the failure's class
+        /// and text (`protocol.parse_failure`, protocol 26): the cause is
+        /// the class's (`Cause.of_class`). Data with no class, or a byte
+        /// that is no class, is no correct sidecar's: `answer_violation`,
+        /// its process given up on. Of any class, the process that
+        /// answered takes its next CALL (the adapters' contract, 2.7):
+        /// nothing of a phase outlives its CALL in a correct SDK, and one
+        /// that cannot vouch for its own state ends itself.
+        pub fn answered_failure(slot: *const PipelineSlot, data: []const u8) Failure {
+            const failure = protocol.parse_failure(data) orelse {
+                log.mark.warn("ref={x:0>32}: sidecar: a failure with no class of protocol {d} " ++
+                    "({d} bytes)", .{ slot.reference, protocol.protocol_version, data.len });
+                return .{ .cause = .answer_violation };
+            };
+            sidecar_failed_log(slot, failure.text);
+            return .{
+                .cause = failure_record.Cause.of_class(failure.class, false),
+                .text = failure.text,
+            };
+        }
+
+        /// What waits for a server started with `--failures-on-page`
+        /// (`Server.failure_development`) to stop, after an assertion
+        /// (class `assertion`, cause `sidecar_assertion`; piece 9.5):
+        /// its record is written, then its page is sent (a request's),
+        /// then the server stops (`Server.Stop.assertion`), and `tiger-web
+        /// dev` says the record's text and starts it again at the next
+        /// save. A server users reach is never started so: there the
+        /// request fails, and the server goes on.
+        pub const AssertionStop = struct {
+            /// The connection the failure page goes on, or null: no
+            /// client (a cron's run, a submitted operation, a stream's
+            /// re-render, a worker's run).
+            connection: ?*const Connection,
+            /// The tick the assertion was recorded in. The page is given
+            /// at most `assertion_stop_ticks_max` to go: a client that
+            /// reads nothing does not keep the server running.
+            tick: u32,
+        };
+
+        /// 1 second of ticks: a page of a few KiB to a client on the
+        /// same machine goes in well under one tick.
+        pub const assertion_stop_ticks_max = @divExact(1000, constants.tick_ms);
+
+        /// An assertion was recorded (`reference`): on a development
+        /// server, the stop is asked once its page is sent
+        /// (`assertion_stop_check`). The first assertion is the one the
+        /// server stops for.
+        fn assertion_stop_wait(server: *Server, connection: ?*const Connection) void {
+            if (server.failure_development == null) return;
+            if (server.assertion_stop != null) return;
+            server.assertion_stop = .{ .connection = connection, .tick = server.tick_count };
+        }
+
+        /// Each tick, and after the IO's callbacks: an assertion waiting
+        /// to stop the server stops it once its page is no longer being
+        /// sent, or past its bound.
+        pub fn assertion_stop_check(server: *Server) void {
+            const waiting = server.assertion_stop orelse return;
+            assert(server.failure_development != null);
+            const sending = if (waiting.connection) |connection|
+                connection.state == .sending
+            else
+                false;
+            const waited = server.tick_count -% waiting.tick;
+            if (sending and waited < assertion_stop_ticks_max) return;
+            Server.Processes.stop_ask(server, .assertion);
         }
 
         /// The causes whose record always says more in its text: the write
@@ -204,7 +276,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             // or the server's (`text_required`; and `query_failed`, for a
             // query that asked for the clock or for randomness).
             if (failure.text.len > 0) {
-                assert(failure.cause == .sidecar_failed or failure.cause == .query_failed or
+                assert(failure.cause.answered_by_sidecar() or failure.cause == .query_failed or
                     text_required(failure.cause));
             }
             if (text_required(failure.cause)) assert(failure.text.len > 0);
@@ -212,7 +284,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             // Only a sidecar's text names an operation (`operation_of`).
             const operation = operation_of(
                 slot,
-                if (failure.cause == .sidecar_failed) failure.text else "",
+                if (failure.cause.answered_by_sidecar()) failure.text else "",
             );
             log.mark.warn("ref={x:0>32}: given up: {s} .{s} at {s}: {s} ({s}), {s}", .{
                 slot.reference,
@@ -223,6 +295,11 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 @tagName(failure_record.kind_of(failure.cause)),
                 @tagName(outcome),
             });
+            // An assertion stops a development server, once its record
+            // is written and its page sent (piece 9.5).
+            if (failure.cause == .sidecar_assertion) {
+                assertion_stop_wait(server, if (slot.kind == .request) slot.connection else null);
+            }
             if (!record_wanted(slot, outcome)) return;
             const record = record_build(server, slot, operation, outcome, failure);
             const written = record_write(server, &record);
@@ -583,7 +660,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
             assert(run.dispatch_op > 0);
             assert(run.attempt == 1);
             assert(text.len <= protocol.failure_text_max);
-            if (text.len > 0) assert(cause == .worker_failed or cause == .answer_violation);
+            if (text.len > 0) assert(cause.answered_by_sidecar() or cause == .answer_violation);
             // Pair: the run's deadline is its timeout, checked each tick.
             if (cause == .worker_deadline) assert(run.call_ticks > 0);
             _ = record_write(server, &.{
@@ -600,6 +677,9 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
                 .call_duration = .{ .ticks = run.call_ticks, .tick_ms = constants.tick_ms },
                 .failure_text = text,
             });
+            // A worker's assertion stops a development server too, once
+            // its record is written: there is no page (piece 9.5).
+            if (cause == .sidecar_assertion) assertion_stop_wait(server, null);
         }
 
         /// A submitted operation's record names the dispatch it ends,
@@ -753,6 +833,7 @@ pub fn ServerFailuresType(comptime App: type, comptime Server: type) type {
         /// The tick's end for the record: a tick's drops are said in one
         /// line (`Writer.tick`); each was counted when it was dropped.
         pub fn tick(server: *Server) void {
+            assertion_stop_check(server);
             server.cross_site_refusals.tick();
             const writer = server.failures orelse return;
             const dropped = writer.tick();

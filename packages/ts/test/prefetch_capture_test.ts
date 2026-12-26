@@ -169,15 +169,16 @@ const two: PrefetchKeyInfo[] = [{ key: "source", mode: "query" }, { key: "target
   const declaring = (sql: string, params: unknown[]) => (_m: any, db: any) =>
     ({ a: db.query(sql, ...params) });
   check("empty SQL is refused",
-    refusal(declaring("", []), one) === "db.query: the SQL is 0 bytes; it is 1 to 4096");
+    refusal(declaring("", []), one) ===
+      "db.query: the SQL is 0 bytes; it is 1 to 4096 (sql_max)");
   check("SQL over the limit is refused",
     refusal(declaring("S".repeat(4097), []), one) ===
-      "db.query: the SQL is 4097 bytes; it is 1 to 4096");
+      "db.query: the SQL is 4097 bytes; it is 1 to 4096 (sql_max)");
   check("SQL at the limit is learned",
     capturePrefetch(declaring("S".repeat(4096), []), ctx, one).queries.length === 1);
   check("256 parameters are refused",
     refusal(declaring("S", new Array(256).fill(1)), one) ===
-      "db.query: 256 parameters; the most is 255");
+      "db.query: 256 parameters; the most is 255 (parameters_max)");
   check("255 parameters are learned",
     capturePrefetch(declaring("S", new Array(255).fill(1)), ctx, one)
       .queries[0].params.length === 255);

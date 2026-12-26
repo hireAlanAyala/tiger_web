@@ -140,6 +140,14 @@ pub const slots_max = 16_384;
 /// counter and its log line report.
 pub const failure_records_per_tick_max = 8;
 
+/// The exit code of a server started with `--failures-on-page` that
+/// stopped at an assertion (class `assertion`, cause
+/// `sidecar_assertion`; piece 9.5), once its record was written and its
+/// page sent. `tiger-web dev` reads the newest record then, says its
+/// text (where the assertion is), and starts the server again at the
+/// next save. Any other stop of a server is 1.
+pub const assertion_stop_exit_code: u8 = 3;
+
 comptime {
     assert(slot_size % header_size == 0);
     assert(protocol.failure_text_max < header_size);
@@ -169,8 +177,11 @@ pub const Kind = enum(u8) {
 /// What failed, where. Each site that gives up on an operation names
 /// one; `kind_of` maps every one to its kind.
 pub const Cause = enum(u8) {
-    /// The sidecar answered with the failure flag: a handler threw, or
-    /// its SDK refused a limit at the call. Its text says which.
+    /// The sidecar answered with the failure flag, class `threw`
+    /// (`protocol.FailureClass`): a handler threw. Before protocol 26,
+    /// which has no class, any failure the sidecar answered: a throw, a
+    /// limit its SDK refused at the call, a CALL it could not read. Its
+    /// text says what.
     sidecar_failed = 1,
     /// A sidecar's answer over a limit of the server's that a correct
     /// sidecar can reach (a page of many lines, over its event).
@@ -201,7 +212,8 @@ pub const Cause = enum(u8) {
     sidecar_closed = 12,
     /// The sidecar did not answer in time; its process was killed.
     time_limit = 13,
-    /// A worker's run threw: its failure text is the worker's.
+    /// A worker's run threw (class `threw`; before protocol 26, any
+    /// failure it answered): its failure text is the worker's.
     worker_failed = 14,
     /// A worker's run returned a result over `worker_result_max`.
     /// Written by servers before protocol 16, which refuse such a
@@ -252,6 +264,62 @@ pub const Cause = enum(u8) {
     /// A handle a GET runs answered with writes, dispatches or a session
     /// change: refused, none of it applied.
     get_writes = 26,
+    /// The sidecar answered with the failure flag, class `assertion`
+    /// (protocol 26), for a phase or a worker's run: the SDK's `assert`
+    /// was given false. Its text is where. On a server started with
+    /// `--failures-on-page` it stops the server once it is recorded
+    /// (`Server.assertion_stop`).
+    sidecar_assertion = 27,
+    /// The sidecar answered with the failure flag, class `limit`
+    /// (protocol 26), for a phase or a worker's run: its SDK refused
+    /// something at the call, a limit of the wire's. Its text names the
+    /// limit.
+    sidecar_limit = 28,
+    /// The sidecar answered with the failure flag, class
+    /// `call_unreadable` (protocol 26), for a phase or a worker's run:
+    /// its SDK could not read the CALL, and ran no handler code. No
+    /// correct server sends such a CALL to a correct SDK.
+    sidecar_call_unreadable = 29,
+
+    /// The cause of a failure the sidecar answered, by its class
+    /// (`protocol.FailureClass`): a worker's run's (`worker`) or a
+    /// phase's. A throw keeps the cause it had before protocol 26.
+    pub fn of_class(class: protocol.FailureClass, worker: bool) Cause {
+        return switch (class) {
+            .threw => if (worker) .worker_failed else .sidecar_failed,
+            .assertion => .sidecar_assertion,
+            .limit => .sidecar_limit,
+            .call_unreadable => .sidecar_call_unreadable,
+        };
+    }
+
+    /// The class of a failure the sidecar answered (`of_class` read
+    /// back), or null for any other cause. A record of a protocol before
+    /// 26 has no class: its `sidecar_failed` or `worker_failed` is any
+    /// failure (`protocol_version` says which it is).
+    pub fn failure_class(cause: Cause) ?protocol.FailureClass {
+        return switch (cause) {
+            .sidecar_failed, .worker_failed => .threw,
+            .sidecar_assertion => .assertion,
+            .sidecar_limit => .limit,
+            .sidecar_call_unreadable => .call_unreadable,
+            else => null,
+        };
+    }
+
+    /// A failure the sidecar answered, of any class: its text is the
+    /// sidecar's own.
+    pub fn answered_by_sidecar(cause: Cause) bool {
+        return switch (cause) {
+            .sidecar_failed,
+            .worker_failed,
+            .sidecar_assertion,
+            .sidecar_limit,
+            .sidecar_call_unreadable,
+            => true,
+            else => false,
+        };
+    }
 };
 
 /// Every cause's kind, in one place.
@@ -265,6 +333,7 @@ pub fn kind_of(cause: Cause) Kind {
         .write_failed,
         .worker_failed,
         .refusal_unkept,
+        .sidecar_assertion,
         => .application,
         .answer_over_limit,
         .handle_refused,
@@ -274,8 +343,9 @@ pub fn kind_of(cause: Cause) Kind {
         .worker_deadline,
         .items_undeliverable,
         .items_unplaceable,
+        .sidecar_limit,
         => .limit,
-        .answer_violation => .protocol,
+        .answer_violation, .sidecar_call_unreadable => .protocol,
         .commit_failed,
         .no_room,
         .no_log,
@@ -1146,6 +1216,25 @@ pub fn find(source: Target, slot_count: u32, reference: u128, header: *SlotHeade
     return index;
 }
 
+/// The slot that holds the newest record of this cause, or null: what
+/// `tiger-web dev` reads when its server stopped at an assertion
+/// (`assertion_stop_exit_code`).
+pub fn newest_of_cause(source: Target, slot_count: u32, cause: Cause, header: *SlotHeader) ?u32 {
+    var found: ?u32 = null;
+    var sequence_found: u64 = 0;
+    for (0..slot_count) |index| {
+        if (slot_header_read(source, slot_count, @intCast(index), header) != .valid) continue;
+        if (header.cause != @intFromEnum(cause)) continue;
+        if (found == null or header.sequence > sequence_found) {
+            found = @intCast(index);
+            sequence_found = header.sequence;
+        }
+    }
+    const index = found orelse return null;
+    assert(slot_header_read(source, slot_count, index, header) == .valid);
+    return index;
+}
+
 /// A record found in the file: its slot and its number.
 pub const Found = struct {
     index: u32,
@@ -1775,4 +1864,42 @@ test "failure record: a duration as people read it, within its bound" {
     const longest: Duration = .{ .ticks = std.math.maxInt(u32), .tick_ms = std.math.maxInt(u16) };
     try longest.write(stream.writer());
     try testing.expect(stream.getWritten().len <= Duration.text_max);
+}
+
+test "failure record: a failure's class is its cause, each with its kind (protocol 26)" {
+    const Class = protocol.FailureClass;
+    // A throw keeps the causes of before protocol 26, for a phase and a
+    // worker's run; the other classes are causes of their own, the same
+    // for both, the record's slot kind telling which it was.
+    try testing.expectEqual(Cause.sidecar_failed, Cause.of_class(.threw, false));
+    try testing.expectEqual(Cause.worker_failed, Cause.of_class(.threw, true));
+    for ([_]bool{ false, true }) |worker| {
+        try testing.expectEqual(Cause.sidecar_assertion, Cause.of_class(.assertion, worker));
+        try testing.expectEqual(Cause.sidecar_limit, Cause.of_class(.limit, worker));
+        try testing.expectEqual(
+            Cause.sidecar_call_unreadable,
+            Cause.of_class(.call_unreadable, worker),
+        );
+    }
+    const kinds = [_]struct { Class, Kind }{
+        .{ .threw, .application },
+        .{ .assertion, .application },
+        .{ .limit, .limit },
+        .{ .call_unreadable, .protocol },
+    };
+    for (kinds) |pair| {
+        const cause = Cause.of_class(pair[0], false);
+        try testing.expectEqual(pair[0], cause.failure_class().?);
+        try testing.expectEqual(pair[0], Cause.of_class(pair[0], true).failure_class().?);
+        try testing.expectEqual(pair[1], kind_of(cause));
+        try testing.expect(cause.answered_by_sidecar());
+        try testing.expect(Cause.of_class(pair[0], true).answered_by_sidecar());
+    }
+    // The values taken: the next free ones after 26, never another's.
+    try testing.expectEqual(@as(u8, 1), @intFromEnum(Cause.sidecar_failed));
+    try testing.expectEqual(@as(u8, 27), @intFromEnum(Cause.sidecar_assertion));
+    try testing.expectEqual(@as(u8, 28), @intFromEnum(Cause.sidecar_limit));
+    try testing.expectEqual(@as(u8, 29), @intFromEnum(Cause.sidecar_call_unreadable));
+    try testing.expect(!Cause.answer_violation.answered_by_sidecar());
+    try testing.expect(Cause.answer_violation.failure_class() == null);
 }

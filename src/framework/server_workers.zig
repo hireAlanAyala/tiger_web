@@ -581,22 +581,28 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
 
         /// The runs that answered (`completed` transport entries): each
         /// one's end goes into its pending dispatch, its failure, if it
-        /// failed, into the record, and its entry is released. The
-        /// process of one that failed is replaced before it runs again
-        /// (`Server.Processes.worker_process_replace`).
+        /// failed, into the record, and its entry is released. A run
+        /// that failed, of any class (`protocol.FailureClass`: it threw,
+        /// an assertion, a limit, a CALL it could not read), costs its
+        /// process nothing: the process takes its next run (the
+        /// adapters' contract, 2.7). Only a process whose answer broke
+        /// the protocol (`answer_violation`) is replaced before it runs
+        /// again (`Server.Processes.worker_process_replace`): its SDK
+        /// cannot vouch for itself.
         fn runs_answered_take(server: *Server) void {
             // Bounded: each pass releases one entry.
             while (server.worker_dispatch.take_completed()) |entry| {
-                const failed = run_answered(server, entry);
+                const violated = run_answered(server, entry);
                 const process = entry.owner;
                 server.worker_dispatch.release(entry);
-                if (failed) Server.Processes.worker_process_replace(server, process);
+                if (violated) Server.Processes.worker_process_replace(server, process);
             }
         }
 
         /// A run that answered (`completed`): its end into its pending
         /// dispatch, its failure, if it failed, into the record. Whether
-        /// it failed. The entry is the caller's to release.
+        /// its answer broke the protocol (`answer_violation`). The entry
+        /// is the caller's to release.
         fn run_answered(server: *Server, entry: *const WorkerDispatch.Entry) bool {
             assert(entry.state == .completed);
             const id = entry.dispatch_id();
@@ -610,17 +616,20 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 .none => switch (entry.result_kind) {
                     .none => run_end(server, id, .none, "", null, "", call_ticks),
                     .named => named_take(server, entry, call_ticks),
-                    .threw => unreachable,
+                    .failed => unreachable,
                 },
-                .threw => {
-                    assert(entry.result_kind == .threw);
+                .failed => {
+                    assert(entry.result_kind == .failed);
                     const text = entry.result_data_slice();
+                    // Its class is the record's, by its cause; the
+                    // failure operation is told `threw` whatever the
+                    // class (piece 10.2: the log's format is unchanged).
                     run_end(
                         server,
                         id,
                         .{ .failed = .{ .ended = .threw } },
                         "",
-                        .worker_failed,
+                        failure_record.Cause.of_class(entry.result_class.?, true),
                         text[0..@min(text.len, protocol.failure_text_max)],
                         call_ticks,
                     );
@@ -639,7 +648,10 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
             }
             // Ended, and in the index until what it submits resolves
             // it (`submitted_start`, later in this poll).
-            return server.pending_index.find(id).?.end == .failed;
+            const dispatch_ended = server.pending_index.find(id).?;
+            assert(dispatch_ended.state == .ended);
+            return entry.run_failure == .answer_malformed or
+                (entry.run_failure == .none and dispatch_ended.end == .failed);
         }
 
         /// The runs cut short (a query past the most, or a turn handed
@@ -655,7 +667,7 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
                 const cause: failure_record.Cause = switch (entry.run_failure) {
                     .queries_too_many => .worker_queries_too_many,
                     .query_malformed => .answer_violation,
-                    .none, .threw, .answer_malformed => unreachable,
+                    .none, .failed, .answer_malformed => unreachable,
                 };
                 run_stop(
                     server,
@@ -872,6 +884,9 @@ pub fn ServerWorkersType(comptime App: type, comptime Server: type) type {
         fn cause_said(cause: failure_record.Cause) []const u8 {
             return switch (cause) {
                 .worker_failed => "it threw",
+                .sidecar_assertion => "an assertion failed",
+                .sidecar_limit => "its SDK refused a limit at the call",
+                .sidecar_call_unreadable => "its SDK could not read its CALL",
                 .worker_deadline => "it ran past its timeout, and is stopped",
                 .worker_process_ended => "its process ended while it ran",
                 .worker_queries_too_many => "it asked more queries than a worker may",

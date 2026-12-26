@@ -635,7 +635,12 @@ pub const CallTag = enum(u8) {
 /// under `cancel = g` alone, and the run finished with `done = g`,
 /// stored last, with a RESULT or with nothing. The sequence numbers
 /// (`server_seq`, `sidecar_seq`) are gone.
-pub const protocol_version: u16 = 25;
+/// Version 26 is a failure's class: a RESULT with the failure flag, a
+/// request's or a worker's, carries `[class: u8][text]`
+/// (`FailureClass`: threw, assertion, limit, call_unreadable), where it
+/// carried the text alone; the text is still at most
+/// `failure_text_max` bytes, after the class byte.
+pub const protocol_version: u16 = 26;
 
 /// tag(1) + version(2) + registry_checksum(4) + process(8) +
 /// handlers_fingerprint(16) + build_digest(16) + role(1).
@@ -806,9 +811,11 @@ pub const function_name_max = 128;
 /// RESULT flag byte.
 pub const ResultFlag = enum(u8) {
     success = 0x00,
-    /// The sidecar ran the CALL and refused it (a handler threw, a
-    /// limit refused at the call, a CALL it could not read); `data` is
-    /// the reason, for the log. The same request would fail again.
+    /// The sidecar ran the CALL and refused it (a handler threw, an
+    /// assertion of the SDK's failed, a limit refused at the call, a
+    /// CALL it could not read); `data` is the failure's class and the
+    /// reason, for the log (`parse_failure`, protocol 26). The same
+    /// request would fail again.
     failure = 0x01,
     /// No handler's `route` accepted the request the CALL carried: the
     /// sidecar is healthy and the request is not one the app accepts.
@@ -821,6 +828,43 @@ pub const ResultFlag = enum(u8) {
     /// carries on as after a route_prefetch CALL.
     rerouted = 0x03,
 };
+
+/// Why a phase, or a worker's run, failed, in every language: the first
+/// byte of a failure's data (protocol 26), the reason's text after it.
+/// The values start at 1 so that a zeroed byte is no class.
+///
+/// `threw`: handler code failed in any way but the SDK's assert (a
+/// JavaScript throw of any type, a Rust panic of any origin). `assertion`:
+/// the SDK's `assert` was given false; on a server started with
+/// `--failures-on-page` it stops the server once its record is written
+/// (`Server.assertion_stop`). `limit`: the SDK refused something at a
+/// call, a limit of the wire's (`docs/guide/limits.md`); its text names
+/// the limit. `call_unreadable`: the SDK could not read the CALL, and ran
+/// no handler code. Each is its own cause in the failure record
+/// (`failure_record.Cause.of_class`). None of them costs the process
+/// that answered it: it takes its next CALL, a request's or a worker's.
+pub const FailureClass = enum(u8) {
+    threw = 1,
+    assertion = 2,
+    limit = 3,
+    call_unreadable = 4,
+};
+
+/// A failure's data, read: its class and its text, cut to
+/// `failure_text_max` bytes (the class byte is not counted). Null: no
+/// class byte, or one that is no class: an answer no correct sidecar
+/// gives.
+pub const Failure = struct {
+    class: FailureClass,
+    text: []const u8,
+};
+
+pub fn parse_failure(data: []const u8) ?Failure {
+    if (data.len < 1) return null;
+    const class = std.meta.intToEnum(FailureClass, data[0]) catch return null;
+    const text = data[1..];
+    return .{ .class = class, .text = text[0..@min(text.len, failure_text_max)] };
+}
 
 /// How a worker's run failed, as its failure operation is told: the
 /// `ended` of the data it is given, by `@tagName` (`failure_body_build`
@@ -1452,8 +1496,9 @@ pub fn parse_result_payload(payload: []const u8) ?ResultPayload {
 ///   success  [flag: 0x00][operation: u16 BE]
 ///            operation == 0 (root): nothing follows; the run named none.
 ///            operation != 0: [id: u128 LE][data: JSON, 2 to worker_result_max bytes]
-///   failure  [flag: 0x01][text: 0 to worker_result_max bytes]
+///   failure  [flag: 0x01][class: u8][text: 0 to worker_result_max bytes]
 ///
+/// (the class byte since protocol 26: `FailureClass`)
 /// The operation crosses as its value, as a CALL's does; READY's
 /// registry checksum is what makes the two sides agree on the values.
 /// Whether the value names an operation, and one this worker's source
@@ -1466,8 +1511,9 @@ pub const WorkerResult = union(enum) {
     none,
     /// The run named one operation, with the id and data it gave it.
     named: struct { operation: OperationValue, id: u128, data: []const u8 },
-    /// The run threw: its text, for the log and the failure record.
-    threw: []const u8,
+    /// The run failed (`FailureClass`): its class and text, for the
+    /// log and the failure record.
+    failed: struct { class: FailureClass, text: []const u8 },
 };
 
 /// A named result's bytes before its data: flag, operation, id.
@@ -1481,25 +1527,28 @@ pub const worker_result_payload_max = worker_result_named_prefix_size + worker_r
 
 comptime {
     assert(worker_result_payload_max == 4_115);
-    assert(1 + worker_result_max < worker_result_payload_max);
+    assert(2 + worker_result_max < worker_result_payload_max);
     assert(worker_result_data_min <= worker_result_max);
 }
 
 /// Null: not a worker's RESULT. A flag a worker cannot give, a success
 /// shorter than its operation, bytes after an operation of 0, a named
 /// one with its id cut short, data under 2 bytes or over
-/// `worker_result_max`, a failure's text over `worker_result_max`. A
-/// result over a limit is refused, never cut: half a document is not
-/// what the worker gave.
+/// `worker_result_max`, a failure with no class or one that is no
+/// class, a failure's text over `worker_result_max`. A result over a
+/// limit is refused, never cut: half a document is not what the worker
+/// gave.
 pub fn parse_worker_result(payload: []const u8) ?WorkerResult {
     if (payload.len < 1) return null;
     const flag = std.meta.intToEnum(ResultFlag, payload[0]) catch return null;
     switch (flag) {
         .success => {},
         .failure => {
-            const text = payload[1..];
+            if (payload.len < 1 + 1) return null;
+            const class = std.meta.intToEnum(FailureClass, payload[1]) catch return null;
+            const text = payload[2..];
             if (text.len > worker_result_max) return null;
-            return .{ .threw = text };
+            return .{ .failed = .{ .class = class, .text = text } };
         },
         .route_declined, .rerouted => return null,
     }
@@ -1544,12 +1593,14 @@ pub fn build_worker_result(buf: []u8, result: WorkerResult) usize {
             stdx.copy_disjoint(.exact, u8, data_target, named.data);
             break :written named_size;
         },
-        .threw => |text| written: {
-            assert(text.len <= worker_result_max);
-            assert(buf.len >= 1 + text.len);
+        .failed => |failed| written: {
+            assert(failed.text.len <= worker_result_max);
+            assert(buf.len >= 2 + failed.text.len);
             buf[0] = @intFromEnum(ResultFlag.failure);
-            if (text.len > 0) stdx.copy_disjoint(.exact, u8, buf[1..][0..text.len], text);
-            break :written 1 + text.len;
+            buf[1] = @intFromEnum(failed.class);
+            const text_target = buf[2..][0..failed.text.len];
+            if (failed.text.len > 0) stdx.copy_disjoint(.exact, u8, text_target, failed.text);
+            break :written 2 + failed.text.len;
         },
     };
     assert(size <= worker_result_payload_max);
@@ -1861,6 +1912,18 @@ test "cross-language primitives vector: type tags, constants, CRC spec, as commi
     }
     w.writeAll("},\n") catch unreachable;
 
+    // A failure's class, the first byte of its data (protocol 26).
+    w.writeAll("  \"failure_classes\": {") catch unreachable;
+    {
+        var first = true;
+        inline for (@typeInfo(FailureClass).@"enum".fields) |f| {
+            if (!first) w.writeAll(",") catch unreachable;
+            first = false;
+            w.print("\"{s}\":{d}", .{ f.name, f.value }) catch unreachable;
+        }
+    }
+    w.writeAll("},\n") catch unreachable;
+
     // Query modes.
     w.writeAll("  \"query_modes\": {") catch unreachable;
     {
@@ -2028,6 +2091,31 @@ test "RESULT parse — failure" {
     const result = parse_result_payload(&payload) orelse unreachable;
     try std.testing.expectEqual(ResultFlag.failure, result.flag);
     try std.testing.expectEqual(@as(usize, 0), result.data.len);
+    // No class byte: not a failure of protocol 26.
+    try std.testing.expect(parse_failure(result.data) == null);
+}
+
+test "a failure's class and text (protocol 26)" {
+    // Every class, read back; its text after it.
+    for (std.enums.values(FailureClass)) |class| {
+        const data = [_]u8{@intFromEnum(class)} ++ "why".*;
+        const failure = parse_failure(&data).?;
+        try std.testing.expectEqual(class, failure.class);
+        try std.testing.expectEqualStrings("why", failure.text);
+    }
+    // A class byte alone: an empty text.
+    const alone = parse_failure(&.{@intFromEnum(FailureClass.assertion)}).?;
+    try std.testing.expectEqualStrings("", alone.text);
+    // No class, or a byte that is none: refused.
+    try std.testing.expect(parse_failure("") == null);
+    for ([_]u8{ 0, 5, 0xff }) |byte| try std.testing.expect(parse_failure(&.{byte}) == null);
+    // The class byte is not counted in the text's limit: at the limit the
+    // text is whole; past it, it is cut to the limit.
+    var data: [1 + failure_text_max + 1]u8 = @splat('x');
+    data[0] = @intFromEnum(FailureClass.threw);
+    const at_limit = parse_failure(data[0 .. 1 + failure_text_max]).?;
+    try std.testing.expectEqual(@as(usize, failure_text_max), at_limit.text.len);
+    try std.testing.expectEqual(@as(usize, failure_text_max), parse_failure(&data).?.text.len);
 }
 
 test "sidecar frame parse — RESULT" {
@@ -2185,6 +2273,8 @@ const WorkerResultVector = struct {
         id: ?[]const u8 = null,
         /// A named result's data, or a failure's text.
         data: ?[]const u8 = null,
+        /// A failure's class (`FailureClass`), by its name.
+        class: ?[]const u8 = null,
     };
 
     fn expected_result(vector: *const WorkerResultVector) !WorkerResult {
@@ -2201,8 +2291,9 @@ const WorkerResultVector = struct {
                 .data = expected.data.?,
             } };
         }
-        try std.testing.expectEqualStrings("threw", expected.kind);
-        return .{ .threw = expected.data.? };
+        try std.testing.expectEqualStrings("failed", expected.kind);
+        const class = std.meta.stringToEnum(FailureClass, expected.class.?).?;
+        return .{ .failed = .{ .class = class, .text = expected.data.? } };
     }
 };
 
@@ -2215,7 +2306,10 @@ fn expect_worker_result(expected: WorkerResult, actual: WorkerResult) !void {
             try std.testing.expectEqual(named.id, actual.named.id);
             try std.testing.expectEqualStrings(named.data, actual.named.data);
         },
-        .threw => |text| try std.testing.expectEqualStrings(text, actual.threw),
+        .failed => |failed| {
+            try std.testing.expectEqual(failed.class, actual.failed.class);
+            try std.testing.expectEqualStrings(failed.text, actual.failed.text);
+        },
     }
 }
 
@@ -2277,11 +2371,14 @@ test "worker RESULT: each limit, at it and one past it" {
     buffer[named_len] = 'a';
     try std.testing.expect(parse_worker_result(buffer[0 .. named_len + 1]) == null);
 
-    const threw_len = build_worker_result(&buffer, .{ .threw = &data_max });
-    try std.testing.expectEqual(@as(usize, 1 + worker_result_max), threw_len);
-    try std.testing.expect(parse_worker_result(buffer[0..threw_len]) != null);
-    buffer[threw_len] = 'a';
-    try std.testing.expect(parse_worker_result(buffer[0 .. threw_len + 1]) == null);
+    const failed_len = build_worker_result(&buffer, .{ .failed = .{
+        .class = .threw,
+        .text = &data_max,
+    } });
+    try std.testing.expectEqual(@as(usize, 2 + worker_result_max), failed_len);
+    try std.testing.expect(parse_worker_result(buffer[0..failed_len]) != null);
+    buffer[failed_len] = 'a';
+    try std.testing.expect(parse_worker_result(buffer[0 .. failed_len + 1]) == null);
 
     // Every cut of a named result short of its least data is refused.
     const least_len = build_worker_result(&buffer, .{ .named = .{

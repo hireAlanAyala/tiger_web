@@ -305,6 +305,11 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             /// A server that started no sidecar process has every
             /// request slot quarantined (`Processes.sidecar_process_gone`).
             slots_quarantined,
+            /// A development server (`--failures-on-page`) met an
+            /// assertion: recorded, its page sent (piece 9.5,
+            /// `Failures.AssertionStop`). Its exit code is its own, for
+            /// `tiger-web dev` to wait for the next save.
+            assertion,
         };
 
         comptime {
@@ -786,6 +791,9 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
         /// after each call into it: main.zig kills the sidecars it
         /// started and exits non-zero, before the server runs again.
         stop: ?Stop = null,
+        /// An assertion that stops this development server once its page
+        /// is sent (`Failures.assertion_stop_check`), or null.
+        assertion_stop: ?Failures.AssertionStop = null,
 
         /// Whether any sidecar connection is ready.
         ///
@@ -1848,22 +1856,10 @@ pub fn ServerType(comptime App: type, comptime IO: type, comptime Storage: type)
             switch (result.flag) {
                 .success => server.shm_on_success(slot, result.data),
                 .failure => {
-                    const text = result.data[0..@min(
-                        result.data.len,
-                        proto.failure_text_max,
-                    )];
-                    Failures.sidecar_failed_log(slot, text);
-                    // A sidecar that sends this is alive, read the CALL,
-                    // ran it and refused: a handler threw, the SDK
-                    // refused a limit at the call, or the CALL made no
-                    // sense to it. The same request fails the same way.
-                    // The failures asking again can mend (no sidecar,
-                    // one that died, no answer in time) never come as
-                    // a flag: the server sees them itself.
-                    server.cancel_slot(slot, .out_of_dispatch, .failed, .{
-                        .cause = .sidecar_failed,
-                        .text = text,
-                    });
+                    const failure = Failures.answered_failure(slot, result.data);
+                    const outcome: CancelOutcome =
+                        if (failure.cause == .answer_violation) .violation else .failed;
+                    server.cancel_slot(slot, .out_of_dispatch, outcome, failure);
                 },
                 .route_declined => server.shm_on_route_declined(slot),
                 .rerouted => server.shm_on_rerouted(slot, result.data),

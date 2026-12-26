@@ -573,10 +573,13 @@ pub fn ServerProcessesType(comptime Server: type) type {
         }
 
         /// The worker process `process` is given no other run: its
-        /// last did not end cleanly (it threw, its answer broke the
-        /// protocol, or the server ended it: a deadline, a query past
-        /// the most), and timers, promises or module state it left
-        /// behind could reach into the next. Its connection is ended
+        /// last did not end cleanly (its answer broke the protocol, so
+        /// its SDK cannot vouch for itself, or the server ended it: a
+        /// deadline, a query past the most, and its function may still
+        /// run). A run that failed, of any class (it threw, an
+        /// assertion, a limit, a CALL its SDK could not read), is not
+        /// one: its process takes the next run (the adapters' contract,
+        /// 2.7). Its connection is ended
         /// and its kill asked, as for one given up on
         /// (`terminate_sidecar_connection`); whoever started it starts
         /// a fresh one (the supervisor: `supervisor.zig`). One already

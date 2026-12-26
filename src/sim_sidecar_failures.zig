@@ -685,8 +685,11 @@ fn worker_run_fault(fault: RunFault) !void {
     // stopped: its process says it is free.
     if (fault == .deadline or fault == .queries_too_many) h.worker_stopped_answer(index);
     try std.testing.expect(h.worker_lifecycle_settles());
-    // A run that did not end cleanly leaves its process replaced.
-    try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    // A run the server stopped, or whose answer broke the protocol,
+    // leaves its process replaced; one that threw keeps it (the
+    // adapters' contract, 2.7).
+    const kills: usize = if (fault == .threw) 0 else 1;
+    try std.testing.expectEqual(kills, h.kills().len);
 }
 
 test "failures: a worker's run that did not return is recorded once, under its own reference" {
@@ -1155,4 +1158,190 @@ test "failures: a refusal with a write it does not keep: an application's failur
     const application: u8 = @intFromEnum(failure_record.Kind.application);
     try std.testing.expectEqual(application, header.kind);
     h.sidecar.handle_result_data = null;
+}
+
+// =====================================================================
+// A failure's class (protocol 26), and piece 9.5's stop.
+// =====================================================================
+
+/// A request whose handle_render the sidecar answers with a failure of
+/// `class`, answered `failed`: its reference.
+fn request_failed_of_class(h: *TestHarness, class: protocol.FailureClass) !u128 {
+    h.sidecar.handle_fails = true;
+    h.sidecar.fail_class = class;
+    h.sidecar.fail_text = "[handle] .create_product: why";
+    defer {
+        h.sidecar.handle_fails = false;
+        h.sidecar.fail_class = .threw;
+        h.sidecar.fail_text = null;
+    }
+
+    const mark = marks.check("sidecar failed: .");
+    h.inject_post();
+    const response = h.wait_response() orelse return error.TestUnexpectedResult;
+    try mark.expect_hit();
+    try response.expect_failure(.failed);
+    return page_reference(response);
+}
+
+test "failures: a failure of each class fails its CALL, and its process answers the next" {
+    // A throw, an assertion, a limit and a CALL the SDK could not read
+    // (the adapters' contract, 2.7; decision 60): each fails its
+    // request, nothing applied, recorded under the cause of its class
+    // with the text after the class byte; the process is not given up
+    // on, and answers the next CALL.
+    var h: TestHarness = undefined;
+    try h.init();
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+    h.connect_sidecar();
+    h.connect_http();
+    const process = h.sidecar.process;
+    assert(process != 0);
+    for (std.enums.values(protocol.FailureClass)) |class| {
+        const calls = h.sidecar.calls_processed;
+        const reference = try request_failed_of_class(&h, class);
+        const found = h.failure_find(reference) orelse return error.TestUnexpectedResult;
+        const cause = failure_record.Cause.of_class(class, false);
+        try std.testing.expectEqual(@intFromEnum(cause), found.header.cause);
+        try std.testing.expectEqual(@intFromEnum(failure_record.kind_of(cause)), found.header.kind);
+        try std.testing.expectEqual(protocol.protocol_version, found.header.protocol_version);
+        try std.testing.expectEqualStrings("[handle] .create_product: why", found.header.text());
+        // Not a violation: the process is kept.
+        try std.testing.expect(h.server.sidecar_any_ready());
+        try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+        try std.testing.expect(h.server.stop == null);
+
+        h.prepare_next_request();
+        h.inject_post();
+        const answered = h.wait_response() orelse return error.TestUnexpectedResult;
+        try answered.expect_ok();
+        try std.testing.expectEqual(calls + 2, h.sidecar.calls_processed);
+        try std.testing.expectEqual(process, h.sidecar.process);
+        h.prepare_next_request();
+    }
+}
+
+test "failures: a failure with no class, or a byte that is no class, breaks the protocol" {
+    for ([_]?[]const u8{ null, "\x00why", "\x05why" }) |data| {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record(slot_count, false);
+        h.connect_sidecar();
+        h.connect_http();
+        h.sidecar.handle_fails = true;
+        // None at all: an empty failure; or the bytes given, as they are.
+        h.sidecar.fail_class = null;
+        h.sidecar.fail_text = data orelse "";
+        const mark = marks.check("a failure with no class of protocol");
+        h.inject_post();
+        const response = h.wait_response() orelse return error.TestUnexpectedResult;
+        try mark.expect_hit();
+        try response.expect_failure(.failed);
+        const found = h.failure_find(try page_reference(response)) orelse
+            return error.TestUnexpectedResult;
+        try std.testing.expectEqual(
+            @intFromEnum(failure_record.Cause.answer_violation),
+            found.header.cause,
+        );
+        // Its process is given up on, as for any violation.
+        try std.testing.expectEqual(@as(usize, 1), h.kills().len);
+    }
+}
+
+/// Tick until the server stops, at most `ticks_max` ticks: whether it
+/// did. A stopped server is not ticked again (main.zig exits).
+fn tick_until_stop(h: *TestHarness, ticks_max: u32) bool {
+    for (0..ticks_max) |_| {
+        if (h.server.stop != null) return true;
+        h.tick_all();
+    }
+    return h.server.stop != null;
+}
+
+test "failures: on a development server an assertion stops it, once recorded and its page sent" {
+    // Piece 9.5 (`--failures-on-page`): the record is written, the
+    // failure page sent, then the server stops (`Stop.assertion`, its
+    // own exit code). A throw, a limit and a CALL not read do not stop
+    // it; nor does an assertion on a server that is not one.
+    {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record(slot_count, false);
+        h.failures_on_page("tiger_web.db");
+        h.connect_sidecar();
+        h.connect_http();
+        for ([_]protocol.FailureClass{ .threw, .limit, .call_unreadable }) |class| {
+            _ = try request_failed_of_class(&h, class);
+            try std.testing.expect(!tick_until_stop(&h, 20));
+            try std.testing.expect(h.server.assertion_stop == null);
+            h.prepare_next_request();
+        }
+        // The assertion: its page came whole (the response was read
+        // before the stop), and its record is there.
+        const reference = try request_failed_of_class(&h, .assertion);
+        try std.testing.expect(h.server.assertion_stop != null);
+        const found = h.failure_find(reference) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(
+            @intFromEnum(failure_record.Cause.sidecar_assertion),
+            found.header.cause,
+        );
+        try std.testing.expect(tick_until_stop(&h, 20));
+        try std.testing.expectEqual(sidecar_harness.Server.Stop.assertion, h.server.stop.?);
+    }
+    {
+        var h: TestHarness = undefined;
+        try h.init();
+        defer h.deinit();
+
+        try h.failures_record(slot_count, false);
+        h.connect_sidecar();
+        h.connect_http();
+        _ = try request_failed_of_class(&h, .assertion);
+        try std.testing.expect(h.server.assertion_stop == null);
+        try std.testing.expect(!tick_until_stop(&h, 20));
+        // And the process answers the next.
+        h.prepare_next_request();
+        h.inject_post();
+        const answered = h.wait_response() orelse return error.TestUnexpectedResult;
+        try answered.expect_ok();
+    }
+}
+
+test "failures: on a development server a worker's assertion stops it, once recorded" {
+    // There is no page: the record, then the stop. Its class is the
+    // record's (C-S6); the failure operation is told `threw`.
+    var h: TestHarness = undefined;
+    try h.init_options(.{ .wal = true });
+    defer h.deinit();
+
+    try h.failures_record(slot_count, false);
+    h.failures_on_page("tiger_web.db");
+    h.connect_sidecar();
+    h.connect_http();
+    // A throw first: recorded, and the server goes on.
+    _ = try h.dispatch_worker();
+    h.worker_answer(.{ .threw = "card declined" });
+    h.run_until(TestHarness.worker_lifecycle_settled);
+    try std.testing.expect(h.server.stop == null);
+    try std.testing.expect(h.server.assertion_stop == null);
+    try std.testing.expectEqual(@as(usize, 0), h.kills().len);
+
+    h.prepare_next_request();
+    _ = try h.dispatch_worker();
+    h.worker_answer(.{ .failed = .{ .class = .assertion, .text = "at worker.ts:12" } });
+    try std.testing.expect(tick_until_stop(&h, 50));
+    try std.testing.expectEqual(sidecar_harness.Server.Stop.assertion, h.server.stop.?);
+    const record = h.failure_newest().?;
+    try std.testing.expectEqual(
+        @intFromEnum(failure_record.Cause.sidecar_assertion),
+        record.cause,
+    );
+    try std.testing.expectEqual(@intFromEnum(failure_record.SlotKind.worker_run), record.slot_kind);
+    try std.testing.expectEqualStrings("at worker.ts:12", record.text());
 }

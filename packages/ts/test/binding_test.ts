@@ -237,7 +237,9 @@ function answerRead(result: Uint8Array): {
   const data = Buffer.from(result.subarray(10));
   const flag = result[9];
   if (flag !== ResultFlag.success) {
-    return { flag, status: "", writeCount: -1, text: decoder.decode(data) };
+    // A failure's text is after its class (protocol 26).
+    const text = flag === ResultFlag.failure ? data.subarray(1) : data;
+    return { flag, status: "", writeCount: -1, text: decoder.decode(text) };
   }
   const statusLength = data.readUInt16BE(0);
   const status = decoder.decode(data.subarray(2, 2 + statusLength));

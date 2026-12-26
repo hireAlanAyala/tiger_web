@@ -375,6 +375,10 @@ pub const SimSidecar = struct {
     /// When set, a failure flag (`handle_fails`, `route_prefetch_fails`)
     /// carries this text, as the SDK's (`[phase] .operation: why`).
     fail_text: ?[]const u8,
+    /// The class a failure flag carries before its text (protocol 26),
+    /// `threw` unless a test sets another; null: none at all, a failure
+    /// no correct sidecar answers (`failure_data`).
+    fail_class: ?protocol.FailureClass,
 
     /// The last CALL this sidecar read and the RESULT it wrote for it,
     /// by checksum and length: what a failure record keeps of them.
@@ -636,6 +640,7 @@ pub const SimSidecar = struct {
             .submitted_silent = false,
             .route_prefetch_fails = false,
             .fail_text = null,
+            .fail_class = .threw,
             .call_last_checksum = 0,
             .call_last_len = 0,
             .answer_last_checksum = 0,
@@ -1030,10 +1035,11 @@ pub const SimSidecar = struct {
         }
 
         // Build RESULT frame using protocol helper, write to SHM.
+        var failure_buf: [failure_data_max]u8 = undefined;
         const data: []const u8 = if (flag == .route_declined)
             ""
-        else if (flag == .failure and self.fail_text != null)
-            self.fail_text.?
+        else if (flag == .failure)
+            self.failure_data(&failure_buf, self.fail_text orelse data_buf[0..data_pos])
         else
             data_buf[0..data_pos];
         const pos = protocol.build_result(
@@ -1103,6 +1109,7 @@ pub const SimSidecar = struct {
         else
             true;
         const answer: CronAnswer = if (scripted) self.cron_answer else .ok;
+        var failure_buf: [failure_data_max]u8 = undefined;
         var data_buf: [protocol.frame_max]u8 = undefined;
         var data_pos: usize = 0;
         const flag: protocol.ResultFlag = switch (answer) {
@@ -1121,7 +1128,34 @@ pub const SimSidecar = struct {
         const page = if (scripted) self.cron_page else "";
         data_pos += items_unrendered_write(data_buf[data_pos..], page);
         if (answer == .violation) data_pos = 1;
-        self.result_write(shm_slot, request_id, flag, data_buf[0..data_pos]);
+        const data = if (flag == .failure)
+            self.failure_data(&failure_buf, data_buf[0..data_pos])
+        else
+            data_buf[0..data_pos];
+        self.result_write(shm_slot, request_id, flag, data);
+    }
+
+    /// The most bytes of a failure's data the simulated sidecar writes:
+    /// its class and a text past the limit the server reads
+    /// (`protocol.failure_text_max`), so that a long one is cut there.
+    const failure_data_max = 1 + protocol.failure_text_max + 64;
+
+    /// A failure's data as the SDK writes it (protocol 26): the class
+    /// byte (`fail_class`) and the text, cut to `failure_data_max`.
+    fn failure_data(
+        self: *const SimSidecar,
+        buf: *[failure_data_max]u8,
+        text: []const u8,
+    ) []const u8 {
+        const class = self.fail_class orelse {
+            const len = @min(text.len, buf.len);
+            stdx.copy_disjoint(.exact, u8, buf[0..len], text[0..len]);
+            return buf[0..len];
+        };
+        buf[0] = @intFromEnum(class);
+        const len = @min(text.len, buf.len - 1);
+        stdx.copy_disjoint(.exact, u8, buf[1..][0..len], text[0..len]);
+        return buf[0 .. 1 + len];
     }
 
     /// Write a RESULT into the slot and tell the server.
@@ -1204,8 +1238,9 @@ pub const SimSidecar = struct {
             },
             .route_prefetch => unreachable, // A request's: it has a visitor.
         }
-        const data = if (flag == .failure and self.fail_text != null)
-            self.fail_text.?
+        var failure_buf: [failure_data_max]u8 = undefined;
+        const data = if (flag == .failure)
+            self.failure_data(&failure_buf, self.fail_text orelse data_buf[0..data_pos])
         else
             data_buf[0..data_pos];
         self.result_write(shm_slot, request_id, flag, data);
@@ -2979,7 +3014,11 @@ pub const TestHarness = struct {
             })],
             .threw => |text| payload_buf[0..protocol.build_worker_result(
                 &payload_buf,
-                .{ .threw = text },
+                .{ .failed = .{ .class = .threw, .text = text } },
+            )],
+            .failed => |failed| payload_buf[0..protocol.build_worker_result(
+                &payload_buf,
+                .{ .failed = .{ .class = failed.class, .text = failed.text } },
             )],
             .raw => |bytes| bytes,
         };
@@ -3325,8 +3364,11 @@ pub const WorkerAnswer = union(enum) {
     none,
     /// It returned after `operation.<operation>(id, data)`.
     named: struct { operation: App.Operation, id: u128, data: []const u8 },
-    /// It threw: its text.
+    /// It threw: its text (class `threw`).
     threw: []const u8,
+    /// It failed, of any class (protocol 26): an assertion, a limit, a
+    /// CALL it could not read, or a throw.
+    failed: struct { class: protocol.FailureClass, text: []const u8 },
     /// A RESULT's payload, from its flag on, as it is: an answer no
     /// correct worker host gives (`protocol.parse_worker_result`
     /// refuses it, or it names what the worker may not).

@@ -334,7 +334,7 @@ pub fn stream_rerender_answer(env: *Env, call: Call) void {
 }
 
 pub fn rerender_untracked(env: *Env, call: Call) void {
-    rerender_result(env, call, .failure, "");
+    rerender_result(env, call, .failure, answer_fuzz.failure_data(env));
 }
 
 /// A re-render's RESULT, taken: it changes nothing, and is no
@@ -352,7 +352,7 @@ pub fn rerender_result(env: *Env, call: Call, flag: protocol.ResultFlag, data: [
 pub fn rerender_route_answer(env: *Env, call: Call, stream: *StreamClient) void {
     const prng = &env.prng;
     if (stream.doomed or prng.chance(PRNG.ratio(1, 16))) {
-        rerender_result(env, call, .failure, "");
+        rerender_result(env, call, .failure, answer_fuzz.failure_data(env));
         return rerender_failed(env, stream);
     }
     // Its own operation, and a query of `login_codes` at least: what it
@@ -377,7 +377,7 @@ pub fn rerender_handle_answer(env: *Env, call: Call, stream: *StreamClient) void
     // only after its send ended (`Streams.next`).
     assert(stream.pending_len == null);
     if (stream.doomed or prng.chance(PRNG.ratio(1, 16))) {
-        rerender_result(env, call, .failure, "");
+        rerender_result(env, call, .failure, answer_fuzz.failure_data(env));
         return rerender_failed(env, stream);
     }
     var encoder: Encoder = .{ .buf = env.stream_answer };

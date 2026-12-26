@@ -43,6 +43,7 @@ fn primitives_enums() {
     enum_check!(primitives, "type_tags", protocol::TypeTag);
     enum_check!(primitives, "call_tags", protocol::CallTag);
     enum_check!(primitives, "result_flags", protocol::ResultFlag);
+    enum_check!(primitives, "failure_classes", protocol::FailureClass);
     enum_check!(primitives, "query_modes", protocol::QueryMode);
     enum_check!(primitives, "worker_ended", protocol::WorkerEnded);
     enum_check!(primitives, "process_roles", protocol::ProcessRole);
@@ -200,10 +201,15 @@ fn crc_of_every_frame() {
         // Its first byte is a frame's tag; a RESULT's tenth its flag.
         let tag = protocol::CallTag::from_value(bytes[0]).expect("a tag");
         if tag == protocol::CallTag::Result {
-            assert!(
-                protocol::ResultFlag::from_value(bytes[9]).is_some(),
-                "{name}: its flag"
-            );
+            let flag = protocol::ResultFlag::from_value(bytes[9]);
+            assert!(flag.is_some(), "{name}: its flag");
+            // A failure's data begins with its class (protocol 26).
+            if flag == Some(protocol::ResultFlag::Failure) {
+                assert!(
+                    protocol::FailureClass::from_value(bytes[10]).is_some(),
+                    "{name}: its class"
+                );
+            }
         }
     }
 }

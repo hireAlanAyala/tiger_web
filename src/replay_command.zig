@@ -258,7 +258,12 @@ pub fn run_text(
         .late => unreachable,
     };
     try out.writeAll("--- end of the handlers' output ---\n");
-    const decoded = try command.answer_decode(arena, command.call_function(call), answer);
+    const decoded = try command.answer_decode(
+        arena,
+        command.call_function(call),
+        answer,
+        protocol.protocol_version,
+    );
     for (decoded.fields) |field| try out.print("answer {s: <11}{s}\n", .{
         field.label,
         field.value,
@@ -621,8 +626,10 @@ fn all_call_replay(
 
     try difference_head_write(out, &record.header, names, said.code);
     const function = command.call_function(record.call);
-    const recorded_decoded = try command.answer_decode(arena, function, record.answer);
-    const now_decoded = try command.answer_decode(arena, function, now);
+    const recorded_decoded =
+        try command.answer_decode(arena, function, record.answer, protocol.protocol_version);
+    const now_decoded =
+        try command.answer_decode(arena, function, now, protocol.protocol_version);
     const parts = try command.answers_compare(out, &recorded_decoded, &now_decoded);
     if (parts == 0) {
         const at = std.mem.indexOfDiff(u8, record.answer, now).?;
@@ -1207,7 +1214,8 @@ fn call_replay(
     };
     try out.writeAll("--- end of the handlers' output ---\n");
     const function = command.call_function(record.call);
-    const now_decoded = try command.answer_decode(arena, function, now);
+    const now_decoded =
+        try command.answer_decode(arena, function, now, protocol.protocol_version);
     if (record.answer.len == 0) {
         try out.print("nothing to compare: the record holds no answer (its CALL failed: " ++
             "{s}). What the handlers answer now:\n", .{
@@ -1224,7 +1232,8 @@ fn call_replay(
         return .same;
     }
     try out.writeAll("different: the answer is not the recorded one.\n");
-    const recorded_decoded = try command.answer_decode(arena, function, record.answer);
+    const recorded_decoded =
+        try command.answer_decode(arena, function, record.answer, protocol.protocol_version);
     const parts = try command.answers_compare(out, &recorded_decoded, &now_decoded);
     if (parts == 0) {
         const at = std.mem.indexOfDiff(u8, record.answer, now).?;

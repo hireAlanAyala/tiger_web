@@ -16,6 +16,7 @@
 // statement (answer.ts).
 
 import { statementRefusal, thrownAt } from "./answer.js";
+import { limitError } from "./failure.js";
 import { settleIgnored, thenable } from "./synchronous.js";
 import { phaseRun } from "./ambient.js";
 import { queries_max } from "./protocol_generated.js";
@@ -72,7 +73,8 @@ export function capturePrefetch(
         throw new PrefetchCaptureError(`a query was declared after prefetch had returned. ${not_async}`);
       }
       if (queries.length === capture_queries_max) {
-        throw new PrefetchCaptureError(`more than ${capture_queries_max} queries declared`);
+        throw limitError(thrownAt(new PrefetchCaptureError(
+          `more than ${capture_queries_max} queries declared (queries_max)`), declare));
       }
       // The server's limits for a statement, checked here, where the
       // query is declared: the error's stack starts at the line that
@@ -80,7 +82,8 @@ export function capturePrefetch(
       const text = String(sql);
       const refusal = statementRefusal(text, params);
       if (refusal !== null) {
-        throw thrownAt(new PrefetchCaptureError(`db.${mode}: ${refusal}`), declare);
+        const error = thrownAt(new PrefetchCaptureError(`db.${mode}: ${refusal.text}`), declare);
+        throw refusal.limit ? limitError(error) : error;
       }
       queries.push({ sql: text, params, mode });
       return new Declared(queries.length - 1);

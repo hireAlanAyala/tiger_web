@@ -383,12 +383,18 @@ its process, without failing a request or another worker.
 process is a runtime of its own, with its memory: more processes run
 more workers at once and cost more memory.
 
-A run that does not end cleanly leaves its process: one that threw,
-gave an answer the server refuses, or was stopped (its time was up, or
-it asked a query too many). The server replaces that process with a
-fresh one before it runs another worker, so that a timer, a promise or
-module state the run left behind cannot reach into the next. A run that
-returns, naming an action or none, keeps its process.
+A run that fails keeps its process, whatever failed: it threw, an
+`assert` failed, or the SDK refused a limit at a call. The
+process runs the next worker as it does after a run that returned. Its
+record says which it was (`class` in `tiger-web failures`), and its
+failure action is told `ended: "threw"` for each. Two kinds of run leave
+their process: one the server stopped (its time was up, or it asked a
+query too many), whose function may still be running, and one whose
+answer is not one the SDK gives (the SDK cannot vouch for itself). The
+server replaces that process with a fresh one before it runs another
+worker. A timer or module state a run leaves behind can reach into the
+next run whether it failed or not; `tiger-web replay --all` is what
+finds a handler that depends on it.
 
 When every worker process is busy:
 

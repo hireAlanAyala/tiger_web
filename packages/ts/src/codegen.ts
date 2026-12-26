@@ -31,7 +31,7 @@ import { dirname, relative, resolve, sep } from "node:path";
 // The keys of the phases table, in the order it lists them, and the
 // ones each kind of operation has: the ones the sidecar reads it by.
 import {
-  assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
+  invariant as assert, phaseList, phaseNames, phasesRequired, type OperationKind, type PhaseName,
 } from "./types.js";
 
 export interface CodegenArgs {

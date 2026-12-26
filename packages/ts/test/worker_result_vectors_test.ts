@@ -10,6 +10,7 @@
 import { readFileSync } from "node:fs";
 import { workerResultEncode, type WorkerResult } from "../src/worker_host.ts";
 import { worker_result_max } from "../src/protocol_generated.ts";
+import type { FailureClassName } from "../src/failure.ts";
 
 let failed = 0;
 function check(name: string, ok: boolean, detail = ""): void {
@@ -25,7 +26,10 @@ interface Row {
   name: string;
   hex: string;
   refused?: true;
-  result?: { kind: "none" | "named" | "threw"; operation?: number; id?: string; data?: string };
+  result?: {
+    kind: "none" | "named" | "failed"; operation?: number; id?: string; data?: string;
+    class?: FailureClassName;
+  };
 }
 
 const rows: Row[] = JSON.parse(readFileSync(
@@ -51,8 +55,8 @@ function resultOf(row: Row): WorkerResult {
         kind: "named", operation: result.operation!, id: idBytes(result.id!),
         data: encoder.encode(result.data!),
       };
-    case "threw":
-      return { kind: "threw", text: encoder.encode(result.data!) };
+    case "failed":
+      return { kind: "failed", failureClass: result.class!, text: encoder.encode(result.data!) };
   }
 }
 
@@ -69,7 +73,9 @@ function encoded(result: WorkerResult): string {
 const accepted = rows.filter((row) => row.refused !== true);
 const refused = rows.filter((row) => row.refused === true);
 check("the vectors have rows of each kind, and refusals",
-  ["none", "named", "threw"].every((kind) => accepted.some((row) => row.result?.kind === kind)) &&
+  ["none", "named", "failed"].every((kind) => accepted.some((row) => row.result?.kind === kind)) &&
+  ["threw", "assertion", "limit", "call_unreadable"].every((name) =>
+    accepted.some((row) => row.result?.class === name)) &&
   refused.length > 0, `${accepted.length} accepted, ${refused.length} refused`);
 for (const row of accepted) {
   const hex = encoded(resultOf(row));
@@ -87,16 +93,28 @@ const refusals: Array<[string, WorkerResult]> = [
     { kind: "named", operation: 0, id, data: encoder.encode("{}") }],
   ["named with an id cut short",
     { kind: "named", operation: 1, id: id.subarray(0, 15), data: encoder.encode("{}") }],
-  ["threw with text over worker_result_max",
-    { kind: "threw", text: new Uint8Array(worker_result_max + 1) }],
 ];
 for (const [name, result] of refusals) {
   const hex = encoded(result);
   check(`${name}: not written`, hex.startsWith("threw: "), hex.slice(0, 80));
 }
 for (const name of ["named with one byte of data", "named with data over worker_result_max",
-  "threw with text over worker_result_max"]) {
+  "failed with text over worker_result_max", "failed with no class"]) {
   check(`the vectors refuse it too: ${name}`, refused.some((row) => row.name === name));
+}
+
+// A failure's text past worker_result_max is cut, on a character, where
+// the server refuses one over it: what is written is what it accepts.
+{
+  const long = encoded({ kind: "failed", failureClass: "threw", text: new Uint8Array(
+    worker_result_max + 1).fill(0x61) });
+  check("a failure's text past worker_result_max is cut to it, after the class",
+    long.length === 2 * (2 + worker_result_max) && long.startsWith("0101"), String(long.length));
+  // "é" is two bytes: at the cut it is left whole or not at all.
+  const text = encoder.encode("a" + "é".repeat(worker_result_max));
+  const cut = encoded({ kind: "failed", failureClass: "limit", text });
+  check("cut on a character, never inside one", cut.length === 2 * (2 + worker_result_max - 1) &&
+    cut.startsWith("0103"), String(cut.length));
 }
 
 if (failed > 0) {
