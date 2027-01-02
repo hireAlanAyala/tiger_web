@@ -1567,6 +1567,7 @@ fn cmd_check(
         // The build's lock is let go: they may take minutes. Refused
         // however they end: no written test is a refusal already.
         _ = check_units.run_say(gpa, true, units_language(gpa));
+        check_units.verdict_say(.refused);
         return error.NothingChecked;
     }
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;

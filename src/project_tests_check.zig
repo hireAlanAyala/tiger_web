@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
+const check_units = @import("check_units.zig");
 const project_tests = @import("project_tests.zig");
 const Shell = @import("shell.zig");
 const working = @import("working.zig");
@@ -156,6 +157,7 @@ pub fn check_tests_expect(
     });
     try std.testing.expectEqual(std.process.Child.Term{ .Exited = exit }, result.term);
     const arena = shell.arena.allocator();
+    const stderr = try verdict_left_out(result.stderr, exit, result.stdout.len > 0);
     // A page of the guide shows all of it, and so does the file it is in.
     const said_all = if (std.mem.endsWith(u8, expected.stdout, units_none))
         result.stdout
@@ -169,13 +171,27 @@ pub fn check_tests_expect(
         const audit = exit == 0 and tests.len == 0;
         try std.testing.expectEqualStrings(
             if (audit) audit_new else "",
-            try workers_left_out(arena, machine_first_left_out(result.stderr)),
+            try workers_left_out(arena, machine_first_left_out(stderr)),
         );
         return;
     }
     const stdout = try missed_left_out(arena, said);
     try std.testing.expectEqualStrings(expected.stdout, stdout);
-    try std.testing.expect(std.mem.indexOf(u8, result.stderr, expected.stderr) != null);
+    try std.testing.expect(std.mem.indexOf(u8, stderr, expected.stderr) != null);
+}
+
+/// What `check` said on standard error without its last line, which says what
+/// it came to. Not when the build was refused: then that is its last.
+fn verdict_left_out(stderr: []const u8, exit: u8, built: bool) ![]const u8 {
+    const line = check_units.verdict(switch (exit) {
+        0 => .passed,
+        1 => .failed,
+        2 => .refused,
+        else => unreachable,
+    });
+    const said = std.mem.endsWith(u8, stderr, line);
+    try std.testing.expectEqual(built, said);
+    return if (said) stderr[0 .. stderr.len - line.len] else stderr;
 }
 
 /// What `check` said, without what it says of the workers' own code

@@ -19,6 +19,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const command_error = @import("command_error.zig");
+const working = @import("working.zig");
 const assert = std.debug.assert;
 const pack_start = @import("pack_start.zig");
 const project_settings = @import("project_settings.zig");
@@ -119,7 +120,7 @@ pub const environment = "export TZ=UTC LC_ALL=en_US.UTF-8; ";
 pub const Said = enum { passed, failed, refused };
 
 /// Run the project's tests of functions, and say on standard output how
-/// they ended: the last line of `check`. When tests were named they are
+/// they ended: the last line of its results. When tests were named they are
 /// not run, which is said, as `all` is false. By the program that plays
 /// the written tests, and by the CLI in a project that has none.
 pub fn run_say(allocator: std.mem.Allocator, all: bool, language: Language) Said {
@@ -167,6 +168,21 @@ fn project_run(
     const units = try run(arena, environment, command, timeout_ms_default);
     try units.write(writer, command);
     return if (units.passed()) .passed else .failed;
+}
+
+/// The last line of a `check`, on standard error, whatever it found: who reads
+/// only the end of what it said is told what it came to, as the exit code says
+/// it to a program. What went wrong is said above, where it was found.
+pub fn verdict_say(said: Said) void {
+    std.io.getStdErr().writeAll(verdict(said)) catch {};
+}
+
+pub fn verdict(said: Said) []const u8 {
+    return switch (said) {
+        .passed => "check passed\n",
+        .failed => "check failed: what went wrong is said above\n",
+        .refused => "check refused: what to correct is said above\n",
+    };
 }
 
 /// The command run to its end, or to `timeout_ms`. `before` is what is
@@ -234,8 +250,15 @@ fn group_end(child: *std.process.Child) !std.process.Child.Term {
 fn output_read(child: *std.process.Child, tail: *Tail, timeout_ms: u32) !bool {
     const file = child.stdout.?;
     var timer = try std.time.Timer.start();
+    var doing = working.Step.begin(.{
+        .doing = "running the tests of your functions",
+        .did = null,
+    });
+    defer doing.end();
+
     var ended = false;
     while (true) {
+        doing.say_due();
         const elapsed_ms = timer.read() / std.time.ns_per_ms;
         if (elapsed_ms >= timeout_ms) return ended;
         // Ended: what is in the pipe is read, and no more is waited for.

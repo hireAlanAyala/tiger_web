@@ -41,6 +41,7 @@
 
 const std = @import("std");
 const command_error = @import("command_error.zig");
+const working = @import("working.zig");
 const assert = std.debug.assert;
 
 const stdx = @import("stdx");
@@ -199,7 +200,13 @@ pub fn main() !u8 {
         .refused => .refused,
     };
     // The one that says most stands: refused, failed, passed.
-    return @max(@intFromEnum(written), @intFromEnum(units));
+    const exit: Exit = @enumFromInt(@max(@intFromEnum(written), @intFromEnum(units)));
+    check_units.verdict_say(switch (exit) {
+        .passed => .passed,
+        .failed => .failed,
+        .refused => .refused,
+    });
+    return @intFromEnum(exit);
 }
 
 /// `replay` and `failures`, of the record a failed test left: this is
@@ -358,7 +365,15 @@ fn run(
 
     // It loads the project while the first test is played.
     try suite.again.restart();
-    for (files, read.kept) |*file, rows| try suite.play(file, rows);
+    var doing = working.Step.begin(.{
+        .doing = "playing the tests",
+        .did = null,
+    });
+    for (files, read.kept, 1..) |*file, rows, number| {
+        try suite.play(file, rows);
+        doing.count(@intCast(number), @intCast(files.len));
+    }
+    doing.end();
     try count_write(&suite, &read, refused);
     if (refused > 0 or read.lists_refused) return .refused;
     if (suite.failed > 0) {
