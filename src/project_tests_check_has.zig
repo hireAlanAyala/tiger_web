@@ -60,7 +60,7 @@ test "scaffolded project: check looks for the elements of a page" {
     const asked = [_][]const u8{"tests/asked.test"};
     try project_tests_check.check_tests_expect(shell, project, &asked, 0, .{
         .stdout = "1 test passed, 3 steps\n",
-        .stderr = "[npm]     installing what runs a page under `check` (jsdom, 23 MB, once)",
+        .stderr = "working: installing what runs a page under `check` (jsdom, 23 MB, once)",
     });
     try dir.access(pages_path ++ "/node_modules/jsdom/package.json", .{});
 

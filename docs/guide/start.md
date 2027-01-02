@@ -206,7 +206,7 @@ write it.
 | Test more than this | `testing.md` 1,350; it says when to open `testing-pages.md` 1,200, `testing-workers-and-time.md` 850, `testing-check.md` 1,000, `testing-kept-rows.md` 850, `testing-repl.md` 1,150 |
 | Why a request failed, or is slow | `failures.md` 8,560: search, `benchmark.md` 1,300 |
 | Change a site in use | `changing-a-live-site.md` 1,050 |
-| Put a site online | `on-the-internet.md` 3,300, `scaling.md` 450, `build-dev-deploy.md` 10,400: search |
+| Put a site online | `on-the-internet.md` 3,300, `scaling.md` 450, `build-dev-deploy.md` 10,500: search |
 | Show a long list; take files; add a style sheet | `pagination.md` 500, `files.md` 3,500, `assets.md` 1,450 |
 | Copy in a plugin | `plugins.md` 1,000 |
 | Write in Zig | `zig.md` 1,900 |

@@ -1,6 +1,6 @@
 # How many texts of each file say what is wrong without a name
 # (`src/error_texts_unnamed_test.zig`). The whole may only fall.
-10 cli.zig
+8 cli.zig
 9 packages/ts/src/action.ts
 7 packages/ts/src/ambient.ts
 27 packages/ts/src/answer.ts
@@ -93,6 +93,6 @@
 2 src/repl.zig
 4 src/shell.zig
 1 src/state_machine.zig
-7 src/toolchain.zig
+6 src/toolchain.zig
 2 src/trace.zig
 1 src/trace_command.zig

@@ -231,6 +231,18 @@ action or the tables changed, `dev` takes some seconds and `build` one or
 two minutes, on a small rented machine: `build` compiles the whole server
 again, to make it fast. Each of `dev`, `build` and `check` has a first time.
 
+While it works, a command says so, on standard error:
+
+```
+working: compiling the server, 10 s so far
+working: compiling the server, 40 s so far
+done: compiled the server in 62 s
+```
+
+A step is first said after 10 seconds and then every 30, so a build with
+nothing changed says none of it. The last line of a build that went well is
+`built framework/bin/server`.
+
 **Compiling needs about 1.2 GB of memory**, free or as swap. The build
 looks before it starts. With less it warns and goes on; with so little that
 it has to fail, it stops, and says what it found and how to add swap. On a

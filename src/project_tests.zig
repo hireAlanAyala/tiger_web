@@ -31,6 +31,7 @@ const builtin = @import("builtin");
 const assert = std.debug.assert;
 const stdx = @import("stdx");
 
+const working = @import("working.zig");
 const Shell = @import("shell.zig");
 const EntryHeader = @import("dte/wal.zig").EntryHeader;
 const project_tests_items = @import("project_tests_items.zig");
@@ -5158,12 +5159,10 @@ pub const ProjectServer = struct {
             }
             std.time.sleep(ready_poll_interval_ms * std.time.ns_per_ms);
         }
-        // `dev` says that it builds, that a first build is a long one, and
-        // then nothing until it listens.
-        const log_text = std.mem.trimRight(u8, dev.log_read() catch "", " \n");
-        if (std.mem.endsWith(u8, log_text, "building...") or
-            std.mem.endsWith(u8, log_text, "Later ones are shorter"))
-        {
+        // `dev` says that it compiles, again and again, until it has.
+        const log_text = std.mem.trimRight(u8, dev.log_read() catch "", "\n");
+        const line_at = if (std.mem.lastIndexOfScalar(u8, log_text, '\n')) |at| at + 1 else 0;
+        if (std.mem.startsWith(u8, log_text[line_at..], working.goes_on)) {
             dev.wait_ended_say(
                 "`dev` to compile the project's server, which it still does",
                 compile_poll_count_max,

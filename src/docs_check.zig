@@ -235,6 +235,8 @@ const excused = [_]Excused{
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "52428800 bytes", .why = example },
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "1.2 GB", .why = measurement },
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "7 minutes", .why = measurement },
+    .{ .path = "docs/guide/build-dev-deploy.md", .text = "40 s", .why = example },
+    .{ .path = "docs/guide/build-dev-deploy.md", .text = "62 s", .why = example },
     .{ .path = "docs/guide/your-first-app.md", .text = "2 GB", .why = measurement },
     .{ .path = "docs/guide/zig.md", .text = "4.5 GB", .why = measurement },
     .{ .path = "docs/guide/build-dev-deploy.md", .text = "50 MB", .why = trace_file_max },

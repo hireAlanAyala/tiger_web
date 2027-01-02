@@ -47,6 +47,7 @@ const start_address = @import("src/start_address.zig");
 const toolchain = @import("src/toolchain.zig");
 const data_folder = @import("src/data_folder.zig");
 const pack_start = @import("src/pack_start.zig");
+const working = @import("src/working.zig");
 const dev_machine = @import("src/dev_machine.zig");
 const build_lock = @import("src/build_lock.zig");
 const compile_record = @import("src/compile_record.zig");
@@ -979,9 +980,11 @@ fn cmd_build(gpa: std.mem.Allocator, args: BuildArgs) !void {
     try server_compile(gpa, .server, .ReleaseSafe, args.cpu);
     const digest = manifest_digest() orelse return error.ManifestInvalid;
     try std.fs.cwd().writeFile(.{ .sub_path = server_digest_path, .data = &digest });
+    if (!actions_program(gpa)) {
+        stderr.writeAll("note: the build does not check types: `npx tsc --noEmit` does\n") catch {};
+    }
+    // Last: whoever reads only the end reads this.
     try stdout.print("built {s} ({})\n", .{ server_release_path, try manifest_counts(gpa) });
-    if (actions_program(gpa)) return;
-    stderr.writeAll("note: the build does not check types: `npx tsc --noEmit` does\n") catch {};
 }
 
 /// Whether the command ends once the project's files are written: for
@@ -1096,6 +1099,10 @@ fn project_generate(
     else
         null;
 
+    var watched: working.Watched = undefined;
+    watched.start(.{ .doing = "reading src/", .did = "read src/" });
+    defer watched.stop();
+
     // Step 1: Run the annotation scanner (linked in-process — no subprocess).
     scanner.scan(allocator, .{
         .scan_dir = actions_dir ++ "/",
@@ -1134,6 +1141,7 @@ fn project_generate(
     // Step 3: the copy of the handlers the scan made, put in place of
     // the one that ran, now that the module importing it is written.
     try scanner.client_swap(allocator, generated.client);
+    watched.end();
     // The build is as it is without.
     if (recorder) |*recording| if (recording.finish()) compile_record_feed.feed_start(gpa);
     return lock;
@@ -1254,12 +1262,19 @@ fn packages_ready(gpa: std.mem.Allocator) !void {
 
     // The project's packages may run code as they are installed: without
     // the server's secrets, as the project's own.
-    stdout_say("[npm]     installing the project's packages...\n", .{}) catch {};
+    var watched: working.Watched = undefined;
+    watched.start_said(.{
+        .doing = "installing the project's packages with npm",
+        .did = "installed the project's packages",
+    }, null);
+    defer watched.stop();
+
     var environment = try secrets.project_environment(arena);
     // The bucket's key is the server's.
     environment.remove(pack_start.env_key_id);
     environment.remove(pack_start.env_secret);
     if (try project_tools.install(arena, &environment)) |missing| return tools_refused(missing);
+    watched.end();
 }
 
 fn tools_refused(missing: project_tools.Missing) error{ProjectRefused} {
@@ -1335,12 +1350,12 @@ fn registry_misplaced() bool {
     return true;
 }
 
-/// Said once, before the first build of a kind on a machine (`toolchain.Kind`):
-/// the compiler writes nothing where its output is no terminal, and who saw
-/// the last line for four minutes took it for stuck. On rented machines it
-/// took 4 to 7 minutes (2026-12-28), on a fast one 1 to 2.
-const first_build_said = "[build]   the first build on this machine compiles everything, which " ++
-    "takes 1 to 7 minutes and\n          says nothing until it is done. Later ones are shorter\n";
+/// Said once, before the first build of a kind on a machine (`toolchain.Kind`),
+/// for who waits and for an agent that says how long its command may take. On
+/// rented machines it took 4 to 7 minutes (2026-12-28), on a fast one 1 to 2.
+/// That it goes on is said after it, as of any build (`working.zig`).
+const first_build_said = "note: the first build on this machine compiles everything: " ++
+    "1 to 7 minutes\n";
 
 /// Compile the project's server from the generated project file. The
 /// first build on a machine downloads the compiler and compiles SQLite;
@@ -1401,6 +1416,16 @@ fn server_compile_into(
         try std.fs.cwd().realpathAlloc(arena, std.fs.path.dirname(project_file).?)
     else
         null;
+    var watched: working.Watched = undefined;
+    watched.start(switch (kind.program) {
+        .server => .{ .doing = "compiling the server", .did = "compiled the server" },
+        .check => .{
+            .doing = "compiling the server that the tests run on",
+            .did = "compiled the server that the tests run on",
+        },
+    });
+    defer watched.stop();
+
     try toolchain.server_build(arena, .{
         .zig_exe = zig_exe,
         .source_path = source_path,
@@ -1416,6 +1441,7 @@ fn server_compile_into(
         .git_commit = &git_commit,
         .release = version,
     });
+    watched.end();
     toolchain.succeeded_write(cache.dir, framework_source_id, kind);
 }
 
@@ -1824,7 +1850,17 @@ fn benchmark_earlier_build(
     commit: *const benchmark.Commit,
     folder: []const u8,
 ) !bool {
-    stderr.print("building the application as it was at {s}, once\n", .{commit.short()}) catch {};
+    var watched: working.Watched = undefined;
+    watched.start_said(.{
+        .doing = try std.fmt.allocPrint(
+            arena,
+            "building the application as it was at {s}, once",
+            .{commit.short()},
+        ),
+        .did = "built the earlier application",
+    }, null);
+    defer watched.stop();
+
     std.fs.cwd().deleteTree(folder) catch {};
     const exported = try benchmark.commit_export(arena, commit, folder);
     var cause: []const u8 = exported.said;
@@ -1844,7 +1880,10 @@ fn benchmark_earlier_build(
             .cwd = folder,
             .max_output_bytes = 16 * 1024 * 1024,
         });
-        if (built.term == .Exited and built.term.Exited == 0) return true;
+        if (built.term == .Exited and built.term.Exited == 0) {
+            watched.end();
+            return true;
+        }
         cause = benchmark.build_error_first(built.stderr);
     }
     command_error.write(stderr, .benchmark_earlier_build, "the application at {s} does not " ++
@@ -2082,7 +2121,6 @@ fn pages_ready(gpa: std.mem.Allocator, tests: []const [:0]const u8) !bool {
         &pages_files,
         pages_lock,
         &environment,
-        pages_install_say,
     ) catch |err| {
         command_error.write(stderr, .folder_not_writable, "what runs a page under `check` could " ++
             "not be written\n" ++
@@ -2094,12 +2132,6 @@ fn pages_ready(gpa: std.mem.Allocator, tests: []const [:0]const u8) !bool {
     } orelse return true;
     check_pages_install.write(stderr, refused) catch {};
     return error.ProjectRefused;
-}
-
-fn pages_install_say() void {
-    // Not on standard output, which is the tests' results.
-    stderr.writeAll("[npm]     installing what runs a page under `check` (jsdom, 23 MB, " ++
-        "once)...\n") catch {};
 }
 
 /// Generate the project's files for a command that is not the build: what
