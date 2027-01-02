@@ -6,6 +6,13 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#295](https://github.com/hireAlanAyala/kissly/pull/295)
+
+  `kissly` has colours at a terminal, and only there: green passed, red failed, yellow look at it,
+  cyan is there to be typed or opened. A mark stands before each result, long lines are broken by
+  words, and one line that moves says what goes on and for how long. The text is the one a pipe is
+  given. `NO_COLOR` takes the colours away. And `kissly new` says: keep it super simple.
+
 - [#294](https://github.com/hireAlanAyala/kissly/pull/294)
 
   `kissly check` says how far it is, `working: playing the tests: 3 of 48, 20 s so far`, and its
