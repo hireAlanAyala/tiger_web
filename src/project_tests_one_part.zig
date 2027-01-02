@@ -44,7 +44,7 @@ test "guide: one part of a page follows the database" {
     try project_tests_check.check_expect(shell, project, 0, .{
         .stdout = "3 tests passed, 22 steps\n" ++
             "6400 random requests in 32 runs: nothing went wrong\n",
-        .stderr = "[npm]     installing what runs a page under `check` (jsdom, 23 MB, once)",
+        .stderr = "working: installing what runs a page under `check` (jsdom, 23 MB, once)",
     });
 
     {

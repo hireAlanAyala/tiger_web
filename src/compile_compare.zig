@@ -5,9 +5,10 @@
 //! project's folder, as `build` and as `dev`; it stops before the server
 //! is compiled (`product.env_generate_only`). Everything each left is then
 //! compared: every file of the folder, the source too, byte by byte, what
-//! was printed, and how it ended. Nothing is left out and nothing is made
-//! alike first. A difference between two runs of one way is a finding
-//! about that way, and is mended there.
+//! was printed, and how it ended. One thing is left out, the lines that say
+//! how long a step has taken (`working.zig`), and nothing is made alike
+//! first. A difference between two runs of one way is a finding about that
+//! way, and is mended there.
 //!
 //! Both ways are today's scanner unless `--second=app` is given, so what is
 //! proved is that a build is the same twice, and that this program would see
@@ -55,6 +56,7 @@ const mistakes_typescript = @import("project_tests_mistakes.zig");
 const mistakes_zig = @import("project_tests_zig_mistakes.zig");
 const samples_list = @import("compile_compare_samples.zig");
 const tree = @import("compile_compare_tree.zig");
+const working = @import("working.zig");
 
 const Sample = samples_list.Sample;
 const Difference = tree.Difference;
@@ -1903,7 +1905,7 @@ fn command_run(arena: std.mem.Allocator, command: Command) !Ended {
     }
     return .{
         .stdout = try arena.dupe(u8, poller.fifo(.stdout).readableSlice(0)),
-        .stderr = try arena.dupe(u8, poller.fifo(.stderr).readableSlice(0)),
+        .stderr = try working.lines_left_out(arena, poller.fifo(.stderr).readableSlice(0)),
         .term = try child.wait(),
     };
 }

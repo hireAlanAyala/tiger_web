@@ -6,6 +6,13 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#293](https://github.com/hireAlanAyala/kissly/pull/293)
+
+  A command that takes long says so. A first `kissly build` was silent for minutes when its output
+  went to a file, to CI or to an agent. Now every long step says what it does and how long it has
+  been at it: `working: compiling the server, 40 s so far`, after ten seconds and then every
+  thirty, and `done: compiled the server in 62 s`. The last line of a good build is `built ...`.
+
 - [#292](https://github.com/hireAlanAyala/kissly/pull/292)
 
   Inside the build, and nothing you see changes: in our own repository the builds of a project

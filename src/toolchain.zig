@@ -27,6 +27,7 @@ const command_error = @import("command_error.zig");
 const assert = std.debug.assert;
 const compiler_said = @import("compiler_said.zig");
 const compiler_said_rust = @import("compiler_said_rust.zig");
+const working = @import("working.zig");
 
 const XzStreamType = @import("xz_stream.zig").XzStreamType;
 
@@ -184,10 +185,6 @@ pub fn compiler_ensure(
     }
 
     const stderr = std.io.getStdErr().writer();
-    stderr.print(
-        "Downloading the Zig {s} compiler (49 MB, once per machine)...\n",
-        .{zig_version},
-    ) catch {};
     // A name of its own: two builds may download at once. Removed however
     // this ends, but for a kill, whose file is garbage in a cache.
     const archive_name = try std.fmt.allocPrint(arena, "{s}" ++ partial_infix ++ "{x:0>16}", .{
@@ -199,6 +196,13 @@ pub fn compiler_ensure(
         archive.close();
         cache.deleteFile(archive_name) catch {};
     }
+
+    var watched: working.Watched = undefined;
+    watched.start_said(.{
+        .doing = "downloading the Zig " ++ zig_version ++ " compiler, 49 MB, once per machine",
+        .did = "downloaded the compiler",
+    }, .{ .file = archive, .size_mb = 49 });
+    defer watched.stop();
 
     inline for (zig_sources) |source| {
         const url = source ++ "/" ++ zig_archive.name;
@@ -218,6 +222,7 @@ pub fn compiler_ensure(
             "already, set " ++ env_zig ++ " to its absolute path\n", .{zig_version}) catch {};
         return error.CompilerDownloadFailed;
     }
+    watched.end();
     try compiler_install(cache, directory, archive, zig_archive.sha256);
     return exe;
 }

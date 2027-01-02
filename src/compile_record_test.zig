@@ -14,6 +14,7 @@ const product = @import("product.zig");
 const record = @import("compile_record.zig");
 const Shell = @import("shell.zig");
 const tree = @import("compile_compare_tree.zig");
+const working = @import("working.zig");
 
 /// The project it is done with: small, and the application takes it.
 const project_source = "examples/first-app-zig";
@@ -75,7 +76,10 @@ const Session = struct {
         try session.project_make(work);
         const with = try session.build();
         try testing.expectEqualStrings(without.stdout, with.stdout);
-        try testing.expectEqualStrings(without.stderr, with.stderr);
+        try testing.expectEqualStrings(
+            try working.lines_left_out(arena, without.stderr),
+            try working.lines_left_out(arena, with.stderr),
+        );
         // The process that the build started, and did not wait for.
         try session.processes_wait();
         try testing.expectEqual(0, try session.spool_count(work));

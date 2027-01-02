@@ -14,6 +14,7 @@
 const std = @import("std");
 const check_folders = @import("check_folders.zig");
 const command_error = @import("command_error.zig");
+const working = @import("working.zig");
 const assert = std.debug.assert;
 
 /// The most bytes read of one test's file, to see whether it opens a
@@ -107,7 +108,6 @@ pub fn ready(
     files: []const File,
     lock: []const u8,
     environment: *const std.process.EnvMap,
-    say: *const fn () void,
 ) !?Refused {
     assert(files.len > 0);
     assert(lock.len > 0);
@@ -125,7 +125,13 @@ pub fn ready(
         if (std.mem.eql(u8, installed, lock)) return null;
     } else |_| {}
 
-    say();
+    var watched: working.Watched = undefined;
+    watched.start_said(.{
+        .doing = "installing what runs a page under `check` (jsdom, 23 MB, once)",
+        .did = "installed what runs a page",
+    }, null);
+    defer watched.stop();
+
     // From the lockfile alone, and no package's own script is run.
     var child = std.process.Child.init(&.{
         "npm",       "ci",               "--prefer-offline", "--no-audit",
@@ -141,6 +147,7 @@ pub fn ready(
     const code: u32 = if (term == .Exited) term.Exited else 1;
     if (code != 0) return .{ .install_failed = code };
     try cwd.writeFile(.{ .sub_path = installed_path, .data = lock });
+    watched.end();
     return null;
 }
 

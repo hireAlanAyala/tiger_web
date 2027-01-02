@@ -148,6 +148,7 @@ comptime {
     _ = @import("start_refusal.zig");
     _ = @import("pack_start.zig");
     _ = @import("start_command.zig");
+    _ = @import("working.zig");
     _ = @import("start_runs.zig");
     _ = @import("trace_file.zig");
     _ = @import("write_ledger.zig");

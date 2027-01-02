@@ -71,7 +71,7 @@ test "scaffolded project: check runs a page's own code" {
     };
     try project_tests_check.check_tests_expect(shell, project, &passing, 0, .{
         .stdout = "5 tests passed, 103 steps\n",
-        .stderr = "[npm]     installing what runs a page under `check` (jsdom, 23 MB, once)",
+        .stderr = "working: installing what runs a page under `check` (jsdom, 23 MB, once)",
     });
     try project_tests_check.check_tests_expect(shell, project, &passing, 0, .{
         .stdout = "5 tests passed, 103 steps\n",

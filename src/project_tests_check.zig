@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const builtin = @import("builtin");
 const project_tests = @import("project_tests.zig");
 const Shell = @import("shell.zig");
+const working = @import("working.zig");
 
 /// Run `kissly check` in the project, and hold it to its exit code
 /// and to text of its output.
@@ -236,29 +237,34 @@ test "workers_left_out: the lines of the workers' own code, and no other" {
 /// machine: whichever test is the first there is told that this build takes
 /// minutes (each run of these tests has a cache of its own), and of the
 /// compiler. On GitHub, where each part has a machine of its own, that is
-/// any of them. Nor the note that another command builds the project: a test
-/// that changes a file under a running `dev` meets that build or does not,
-/// by which of the two is first.
+/// any of them. Nor the steps that took long enough to be said (`working.zig`):
+/// which they are is the machine's to say. Nor the note that another command
+/// builds the project: a test that changes a file under a running `dev` meets
+/// that build or does not, by which of the two is first.
 pub fn machine_first_left_out(text: []const u8) []const u8 {
-    // In the order they are said.
     const lines_first = [_][]const u8{
         "note: another kissly command is building this project ",
-        "[build]   the first build on this machine compiles everything, ",
-        "          says nothing until it is done. ",
-        "Downloading the Zig ",
+        "note: the first build on this machine compiles everything: ",
         "info(toolchain): compiler archive: downloaded ",
+        working.goes_on,
+        working.ended,
     };
     var rest = text;
-    for (lines_first) |line| {
-        if (!std.mem.startsWith(u8, rest, line)) continue;
+    // Ends at the first line that is none of them.
+    while (true) {
+        for (lines_first) |line| {
+            if (std.mem.startsWith(u8, rest, line)) break;
+        } else return rest;
         rest = rest[std.mem.indexOfScalar(u8, rest, '\n').? + 1 ..];
     }
-    return rest;
 }
 
 test "machine_first_left_out: what a machine's first compile says, and nothing else" {
-    const downloaded = "Downloading the Zig 0.14.1 compiler (49 MB, once per machine)...\n" ++
-        "info(toolchain): compiler archive: downloaded https://a/zig.tar.xz\n";
+    const downloaded = "working: downloading the Zig 0.14.1 compiler, 49 MB\n" ++
+        "info(toolchain): compiler archive: downloaded https://a/zig.tar.xz\n" ++
+        "done: downloaded the compiler in 9 s\n" ++
+        "working: compiling the server, 10 s so far\n" ++
+        "done: compiled the server in 21 s\n";
     try std.testing.expectEqualStrings("", machine_first_left_out(downloaded));
     try std.testing.expectEqualStrings(
         audit_new,
@@ -266,8 +272,8 @@ test "machine_first_left_out: what a machine's first compile says, and nothing e
     );
     // The line before the compile, where the compiler is there already and
     // where it is not.
-    const first = "[build]   the first build on this machine compiles everything, which takes " ++
-        "1 to 7 minutes and\n          says nothing until it is done. Later ones are shorter\n";
+    const first = "note: the first build on this machine compiles everything: " ++
+        "1 to 7 minutes\n";
     inline for ([_][]const u8{ first, first ++ downloaded }) |said| {
         try std.testing.expectEqualStrings("", machine_first_left_out(said));
         try std.testing.expectEqualStrings(audit_new, machine_first_left_out(said ++ audit_new));
@@ -605,11 +611,11 @@ test "example shop: its rules, as its own tests state them" {
     try std.testing.expectEqual(std.process.Child.Term{ .Exited = 0 }, passed.term);
     // Two of its tests open a page: what runs one is installed, this
     // once.
-    try std.testing.expect(std.mem.startsWith(
+    try std.testing.expect(std.mem.indexOf(
         u8,
-        machine_first_left_out(passed.stderr),
-        "[npm]     installing what runs a page under `check` (jsdom, 23 MB, once)...\n",
-    ));
+        passed.stderr,
+        working.goes_on ++ "installing what runs a page under `check` (jsdom, 23 MB, once)\n",
+    ) != null);
     try std.testing.expect(std.mem.startsWith(u8, passed.stdout, expected));
     // Its test of a function runs with them.
     try std.testing.expect(std.mem.endsWith(u8, passed.stdout, "\n1 unit test passed\n"));

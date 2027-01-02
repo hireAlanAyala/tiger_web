@@ -215,14 +215,15 @@ pub fn install_needed(arena: std.mem.Allocator) !bool {
     return try missing_of_packages(arena);
 }
 
-/// Install them, as the lockfile pins them: `npm install`, which says
-/// what it does on standard error's side of this program's own output.
+/// Install them, as the lockfile pins them: `npm install`. Why it failed it
+/// says on standard error; how many packages it added is nobody's question.
 /// `--prefer-offline`: what npm has in its cache is not asked for again.
 pub fn install(arena: std.mem.Allocator, environment: *const std.process.EnvMap) !?Missing {
     var child = std.process.Child.init(&.{
         "npm", "install", "--prefer-offline", "--no-audit", "--no-fund",
     }, arena);
     child.env_map = environment;
+    child.stdout_behavior = .Ignore;
     const term = child.spawnAndWait() catch |err| switch (err) {
         error.FileNotFound => return .npm,
         else => return err,

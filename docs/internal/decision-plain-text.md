@@ -20,6 +20,15 @@ What follows from it:
   they show the code, and take several lines.
 - **Results to stdout, the rest to stderr, an exit code that says what
   happened.** No colour that a pipe would have to take out.
+- **A command that takes long says so while it does.** A step that is over
+  soon says nothing. One that is not is said on standard error after ten
+  seconds, every thirty after that, and at its end: a whole line each time,
+  which begins `working: ` or `done: ` (`src/working.zig`). Before, a first
+  build said one line and then nothing for 150 seconds (2026-12-28: four to
+  seven minutes on a rented machine), and an agent, or a person reading a
+  log, could not tell it from one that hangs. What is said was measured: how
+  long it has taken, and how many of how many where they are counted. Never a
+  percentage and never how long it will take: a build does not know.
 - **A command says how it is used** when given `--help`, at each command.
 - **No `--json` beside the text** until something real needs it: a second
   form is a second thing to keep true. The exception is one that exists: a
