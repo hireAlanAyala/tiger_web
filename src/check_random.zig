@@ -31,6 +31,7 @@
 
 const std = @import("std");
 const command_error = @import("command_error.zig");
+const working = @import("working.zig");
 const assert = std.debug.assert;
 
 const App = @import("app.zig");
@@ -344,6 +345,11 @@ pub const Random = struct {
     /// each found, in their order: which was done first is not seen.
     fn lanes_run(random: *Random) !void {
         const cores = std.Thread.getCpuCount() catch 1;
+        var doing = working.Step.begin(.{
+            .doing = "sending random requests",
+            .did = null,
+        });
+        doing.unit = " runs";
         var pids: [lanes_count]std.posix.pid_t = undefined;
         var begun: u32 = 0;
         var ended: u32 = 0;
@@ -368,10 +374,21 @@ pub const Random = struct {
                 }) catch {};
                 return error.RandomRunsEnded;
             }
+            doing.count(ended * lane_runs, lanes_count * lane_runs);
         }
+        doing.end();
         // Only now: a lane begun after another was taken, on a machine
         // with fewer cores than lanes, would be a copy with its counts.
-        for (0..lanes_count) |number| try random.lane_take(@intCast(number));
+        // Of what went wrong, the fewest steps that show it are looked for.
+        var shortening = working.Step.begin(.{
+            .doing = "shortening what went wrong",
+            .did = null,
+        });
+        for (0..lanes_count) |number| {
+            try random.lane_take(@intCast(number));
+            shortening.say_due();
+        }
+        shortening.end();
     }
 
     /// A copy of this process, with all that the tests taught it. Its

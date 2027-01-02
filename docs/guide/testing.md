@@ -44,7 +44,7 @@ Does it need a person, a request, the clock or a row? Use `.test`. If not, put i
 
 How a refund is split is a function: `src/refund.ts`, tested in
 `src/refund.test.ts`. `check` runs both kinds and fails when either
-fails. Its last line is about these. A run of one `.test` by name leaves
+fails. Its last result is about these. A run of one `.test` by name leaves
 them out.
 
 `unit_tests` in `.framework` is the command that runs them, in at most 5

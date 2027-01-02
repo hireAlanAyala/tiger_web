@@ -204,10 +204,10 @@ pub const CheckArgs = struct {
         \\                      NNNN is the newest migration's number. Never over a
         \\                      file that is there, nor while a worker still runs
         \\
-        \\Results, failures and the notes on tests: standard output. A refused test, and
-        \\what is said of the two files: standard error. A refused test does not stop the
-        \\others. The same code and tests give the same output. What your actions print
-        \\is not shown: kissly dev shows it.
+        \\Results, failures and notes on tests: standard output. A refused test, and what
+        \\is said of the two files: standard error, with a last line of `check passed`,
+        \\`check failed` or `check refused`. A refused test does not stop the others. The
+        \\same code and tests give the same results. kissly dev shows what actions print.
         \\
         \\In CI:
         \\  kissly check && git diff --exit-code audit.txt workers.txt

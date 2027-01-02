@@ -6,6 +6,12 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#294](https://github.com/hireAlanAyala/kissly/pull/294)
+
+  `kissly check` says how far it is, `working: playing the tests: 3 of 48, 20 s so far`, and its
+  last line on standard error is what it came to: `check passed`, `check failed` or `check
+  refused`. Its exit codes and its standard output are as they were.
+
 - [#293](https://github.com/hireAlanAyala/kissly/pull/293)
 
   A command that takes long says so. A first `kissly build` was silent for minutes when its output

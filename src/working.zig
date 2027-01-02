@@ -51,10 +51,11 @@ pub fn lines_left_out(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return kept.items;
 }
 
-/// The words of a step: as it goes on, and when it is done.
+/// The words of a step: as it goes on, and when it is done. Null when its
+/// result is the next thing that is said.
 pub const Words = struct {
     doing: []const u8,
-    did: []const u8,
+    did: ?[]const u8,
 };
 
 pub const Step = struct {
@@ -82,7 +83,7 @@ pub const Step = struct {
 
     pub fn begin(words: Words) Step {
         assert(words.doing.len > 0);
-        assert(words.did.len > 0);
+        if (words.did) |did| assert(did.len > 0);
         // A machine without a clock that only goes forward runs no server.
         return .{ .words = words, .timer = std.time.Timer.start() catch unreachable };
     }
@@ -102,7 +103,7 @@ pub const Step = struct {
     }
 
     pub fn end(step: *Step) void {
-        if (!step.said) return;
+        if (!step.said or step.words.did == null) return;
         var buffer: [line_size_max]u8 = undefined;
         const text = step.text_ended(&buffer, step.timer.read() / std.time.ns_per_s);
         std.io.getStdErr().writeAll(text) catch {};
@@ -127,7 +128,7 @@ pub const Step = struct {
     fn text_ended(step: *const Step, buffer: []u8, elapsed_s: u64) []const u8 {
         assert(step.said);
         return std.fmt.bufPrint(buffer, ended ++ "{s} in {d} s\n", .{
-            step.words.did, elapsed_s,
+            step.words.did.?, elapsed_s,
         }) catch unreachable;
     }
 };
