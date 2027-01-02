@@ -14,6 +14,10 @@
 //! are counted. Never how long it will take, and no percentage
 //! (docs/internal/decision-plain-text.md).
 //!
+//! At a terminal a person sees one line that moves instead (`terminal.zig`).
+//! Then what is written here is a message to whoever draws it: a byte no
+//! text has, a letter, what it is about, and a line's end (`Message`).
+//!
 //! No thread is made for it here but by `Watched`, for a step that waits
 //! for another program. A step made of parts says it between two of them
 //! (`Step.count`): the program of `check` forks, and has one thread.
@@ -60,6 +64,8 @@ pub const Words = struct {
 
 pub const Step = struct {
     words: Words,
+    /// Its end, or that it stopped, was told to whoever draws it.
+    over: bool = false,
     /// By a clock nobody sets.
     timer: std.time.Timer,
     /// How many of how many, when they are counted.
@@ -77,7 +83,7 @@ pub const Step = struct {
     pub fn begin_said(words: Words) Step {
         var step = begin(words);
         step.said = true;
-        line_write(goes_on ++ "{s}\n", .{words.doing});
+        if (!relayed()) line_write(goes_on ++ "{s}\n", .{words.doing});
         return step;
     }
 
@@ -85,25 +91,43 @@ pub const Step = struct {
         assert(words.doing.len > 0);
         if (words.did) |did| assert(did.len > 0);
         // A machine without a clock that only goes forward runs no server.
-        return .{ .words = words, .timer = std.time.Timer.start() catch unreachable };
+        const timer = std.time.Timer.start() catch unreachable;
+        if (relayed()) line_write("\x1eb{s}\n", .{words.doing});
+        return .{ .words = words, .timer = timer };
     }
 
     /// `number` parts of `total` are done.
     pub fn count(step: *Step, number: u32, total: u32) void {
         assert(number <= total);
         step.counted = .{ .number = number, .total = total };
+        if (relayed()) line_write("\x1ec{d} of {d}{s}\n", .{ number, total, step.unit });
         step.say_due();
     }
 
     /// Said when it is time to.
     pub fn say_due(step: *Step) void {
+        if (relayed()) return;
         var buffer: [line_size_max]u8 = undefined;
         const text = step.text_due(&buffer, step.timer.read() / std.time.ns_per_s) orelse return;
         std.io.getStdErr().writeAll(text) catch {};
     }
 
+    /// Nothing more is said of it: it failed, and why is said by others.
+    pub fn stop(step: *Step) void {
+        if (step.over) return;
+        step.over = true;
+        if (relayed()) line_write("\x1es\n", .{});
+    }
+
     pub fn end(step: *Step) void {
-        if (!step.said or step.words.did == null) return;
+        assert(!step.over);
+        step.over = true;
+        const did = step.words.did orelse {
+            if (relayed()) line_write("\x1es\n", .{});
+            return;
+        };
+        if (relayed()) return line_write("\x1ee{s}\n", .{did});
+        if (!step.said) return;
         var buffer: [line_size_max]u8 = undefined;
         const text = step.text_ended(&buffer, step.timer.read() / std.time.ns_per_s);
         std.io.getStdErr().writeAll(text) catch {};
@@ -163,6 +187,8 @@ pub const Watched = struct {
     fn start_step(watched: *Watched, step: Step, growing: ?Growing) void {
         watched.* = .{ .step = step, .growing = growing, .over = .{}, .thread = null };
         if (growing != null) watched.step.unit = " MB";
+        // It moves by itself there.
+        if (growing == null and relayed()) return;
         watched.thread = std.Thread.spawn(.{}, watch, .{watched}) catch null;
     }
 
@@ -188,8 +214,13 @@ pub const Watched = struct {
         return @intCast(@min(size / (1000 * 1000), growing.size_mb));
     }
 
-    /// Nothing more is said of it: it failed, and why is said by others.
+    /// Nothing more is said of it, when its end was not.
     pub fn stop(watched: *Watched) void {
+        watched.thread_end();
+        watched.step.stop();
+    }
+
+    fn thread_end(watched: *Watched) void {
         const thread = watched.thread orelse return;
         watched.over.set();
         thread.join();
@@ -197,10 +228,104 @@ pub const Watched = struct {
     }
 
     pub fn end(watched: *Watched) void {
-        watched.stop();
+        watched.thread_end();
         watched.step.end();
     }
 };
+
+// =====================================================================
+// At a terminal
+// =====================================================================
+
+/// Before each message. Text has no such byte (ASCII's record separator).
+pub const message_mark = 0x1e;
+/// Under what a pipe takes whole: no other line comes into the middle of one.
+pub const message_size_max = line_size_max;
+
+/// What is told to whoever draws, after the mark and a letter.
+pub const Message = union(enum) {
+    /// A step began: what it does.
+    begun: []const u8,
+    /// How much of it is done.
+    counted: []const u8,
+    /// It is over: what it did.
+    ended: []const u8,
+    /// It is over, and nothing is said of it.
+    stopped,
+    /// What stands under a step that is drawn, for as long as it is.
+    aside: []const u8,
+    /// A line that only a person is told.
+    person: []const u8,
+    /// What takes time begins now: a save.
+    restarted,
+
+    pub fn parse(text: []const u8) ?Message {
+        if (text.len == 0) return null;
+        const rest = text[1..];
+        return switch (text[0]) {
+            'b' => .{ .begun = rest },
+            'c' => .{ .counted = rest },
+            'e' => .{ .ended = rest },
+            's' => .stopped,
+            'a' => .{ .aside = rest },
+            'p' => .{ .person = rest },
+            'r' => .restarted,
+            else => null,
+        };
+    }
+};
+
+/// Under the next step that is drawn, for a person who waits.
+pub fn aside(text: []const u8) void {
+    if (relayed()) line_write("\x1ea{s}\n", .{text});
+}
+
+/// To a person, and not to a pipe: nothing an agent or a log has use for.
+pub fn person_say(text: []const u8) void {
+    if (relayed()) line_write("\x1ep{s}\n", .{text});
+}
+
+/// What is timed begins again.
+pub fn restart() void {
+    if (relayed()) line_write("\x1er\n", .{});
+}
+
+/// The pipe somebody draws from, by its number on this machine. A program
+/// this one starts is given the variable too, and with it this pipe or
+/// another output: it says messages only into the pipe that is named.
+const relay_variable = "FRAMEWORK_DRAWN";
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Null until it was asked.
+var relayed_known: ?bool = null;
+
+/// Standard error is a pipe that somebody draws from: from now on.
+pub fn relay() void {
+    assert(relayed_known == null);
+    const number = pipe_number() orelse return;
+    var buffer: [32]u8 = undefined;
+    const text = std.fmt.bufPrintZ(&buffer, "{d}", .{number}) catch unreachable;
+    if (setenv(relay_variable, text, 1) != 0) return;
+    assert(relayed());
+}
+
+fn relayed() bool {
+    if (relayed_known) |known| return known;
+    const known = known: {
+        const text = std.posix.getenv(relay_variable) orelse break :known false;
+        const number = std.fmt.parseInt(u64, text, 10) catch break :known false;
+        break :known number == pipe_number();
+    };
+    relayed_known = known;
+    return known;
+}
+
+/// Of standard error, when it is a pipe.
+fn pipe_number() ?u64 {
+    const stat = std.posix.fstat(std.posix.STDERR_FILENO) catch return null;
+    if (!std.posix.S.ISFIFO(stat.mode)) return null;
+    return @intCast(stat.ino);
+}
 
 const line_size_max = 256;
 
@@ -269,11 +394,12 @@ test "working: how many of how many, and one line after a part that took minutes
     try std.testing.expect(step.text_due(&buffer, 200 + again_s) != null);
 }
 
-test "working: a watched one is stopped twice, and ends without a word when it was short" {
+test "working: a watched one that was short ends without a word, and may be stopped after" {
     var watched: Watched = undefined;
     watched.start(words_test);
-    watched.stop();
-    watched.stop();
     watched.end();
+    watched.stop();
+    watched.stop();
     try std.testing.expect(!watched.step.said);
+    try std.testing.expect(watched.step.over);
 }

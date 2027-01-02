@@ -848,6 +848,7 @@ comptime {
     _ = @import("project_tests_dev_end.zig");
     _ = @import("project_tests_dev_repaint.zig");
     _ = @import("project_tests_stop.zig");
+    _ = @import("project_tests_terminal.zig");
     _ = @import("project_tests_accounts.zig");
     _ = @import("project_tests_handle_answers.zig");
     _ = @import("project_tests_first_app.zig");
@@ -1780,7 +1781,7 @@ fn all_exec_bounded(shell: *Shell, project: []const u8) !std.process.Child.RunRe
 /// How many processes run in the project's directory: none once replay
 /// and the server have ended, unless one was left behind. Each is
 /// printed.
-fn replay_processes_count(project: []const u8) !u32 {
+pub fn replay_processes_count(project: []const u8) !u32 {
     var project_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const project_real = try std.fs.cwd().realpath(project, &project_buffer);
     var proc = try std.fs.openDirAbsolute("/proc", .{ .iterate = true });

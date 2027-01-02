@@ -85,7 +85,9 @@ named by its rule (`status_not_literal`), not by a number: a name needs no
 table, and TigerBeetle names its results the same way. Its words, reason
 and help are in one table, and a rule that cannot say what to write
 instead is not ready. At most 64 are shown, with the number left out said.
-No colours: a terminal, a log and a test read the same. No form for
+It has no colours of its own: a terminal lays them over the same text
+(`decision-plain-text.md`, "At a terminal"), and a log and a test read it as it
+is. No form for
 machines: tools and AIs read `error[...]` and `-->` already, and a flag
 for it would be the owner's to ask for.
 

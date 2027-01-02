@@ -44,6 +44,7 @@ const admin = @import("src/dte/admin.zig");
 const server_dev_files = @import("src/dte/server_dev_files.zig");
 const secrets = @import("src/dte/secrets.zig");
 const start_address = @import("src/start_address.zig");
+const terminal = @import("src/terminal.zig");
 const toolchain = @import("src/toolchain.zig");
 const data_folder = @import("src/data_folder.zig");
 const pack_start = @import("src/pack_start.zig");
@@ -156,6 +157,8 @@ pub const panic = stdx.panic_bounded.panic;
 pub fn main() !u8 {
     stdx.panic_bounded.faults_install();
     descriptors_open();
+    // At a terminal what is below runs in a process of its own.
+    terminal.show(std.os.argv);
 
     var gpa_allocator = std.heap.GeneralPurposeAllocator(.{}){};
     defer switch (gpa_allocator.deinit()) {
@@ -899,7 +902,12 @@ fn cmd_new(args: NewArgs) !void {
         if (guide != null) ", then " else "",
         guide orelse "",
     });
+    working.person_say("  " ++ simple_hint ++ "\n");
 }
+
+/// For a person who just made a project, or waits for its first build
+/// (owner, 2027-01-02). An agent has no use for it, so no pipe is told.
+const simple_hint = "K.I.S.S. Keep it super simple.";
 
 fn templates_write(dir: std.fs.Dir, name: []const u8, comptime files: anytype) !void {
     var name_buffer: [std.fs.max_name_bytes + 16]u8 = undefined;
@@ -1402,6 +1410,10 @@ fn server_compile_into(
         if (answer == .too_little) return error.ServerBuildFailed;
     }
     if (!succeeded) stderr.writeAll(first_build_said) catch {};
+    // Nothing was ever built in it: the project is new.
+    if (server_for(true, path_exists(server_release_path), path_exists(server_dev_path)) == null) {
+        working.aside(simple_hint);
+    }
 
     const zig_exe = try toolchain.compiler_ensure(arena, cache.dir, cache.path);
     const source_path = try toolchain.source_ensure(
@@ -2953,6 +2965,7 @@ fn dev_build_restore(build: *const server_dev_files.Build) void {
 ///
 /// What was restarted is said once it serves (`DevProcesses.ready_check`).
 fn dev_reload(gpa: std.mem.Allocator, dev: *DevProcesses) !void {
+    working.restart();
     dev.assets_keep();
     const lock = project_generate(gpa, .{
         .registry_check = false,

@@ -243,6 +243,10 @@ A step is first said after 10 seconds and then every 30, so a build with
 nothing changed says none of it. The last line of a build that went well is
 `built framework/bin/server`.
 
+At a terminal the same words have colours, and one line that moves says what is
+going on and for how long. `NO_COLOR=1` takes the colours away, and `TERM=dumb`
+gives a terminal what a pipe gets.
+
 **Compiling needs about 1.2 GB of memory**, free or as swap. The build
 looks before it starts. With less it warns and goes on; with so little that
 it has to fail, it stops, and says what it found and how to add swap. On a
