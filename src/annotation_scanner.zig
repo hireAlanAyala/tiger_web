@@ -2434,8 +2434,7 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 // compiler checks are there, and the strings of its body
                 // that begin as SQL are held to a read.
                 if (adapter.runtime == .native) {
-                    var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                    while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                    sql_strings_check(&diagnostics, ann, content, quote);
                     continue;
                 }
                 sql_calls.calls_check(&diagnostics, ann, content, adapter.comment_prefix);
@@ -2500,13 +2499,11 @@ pub fn scan(allocator: std.mem.Allocator, opts: ScanOptions) !void {
                 if (adapter.runtime == .sidecar) {
                     sql_calls.calls_check(&diagnostics, ann, content, adapter.comment_prefix);
                 } else {
-                    var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                    while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                    sql_strings_check(&diagnostics, ann, content, quote);
                 }
             },
             .render => {
-                var sql_iter = SqlStringIterator.init(content, function.body, quote);
-                while (sql_iter.next()) |sql| sql_check(&diagnostics, ann, content, sql);
+                sql_strings_check(&diagnostics, ann, content, quote);
             },
             .translate, .worker, .cron => {}, // Route/worker/cron have no SQL.
         }
@@ -2918,9 +2915,23 @@ pub fn annotation_place(annotation: ?Annotation) ?diagnostic.Related {
     return .{ .file = ann.file_index, .span = ann.span };
 }
 
+/// The SQL literals of a phase, each where it stands.
+pub fn sql_strings_check(
+    diagnostics: *Diagnostics,
+    ann: Annotation,
+    content: []const u8,
+    quote: u8,
+) void {
+    var sql_iter = SqlStringIterator.init(content, ann.binding.function.body, quote);
+    while (sql_iter.next()) |sql| sql_check(diagnostics, ann, content, sql);
+}
+
 /// One SQL literal of a phase (`SqlStringIterator`, a slice of
 /// `content`), against what the phase may run: a prefetch and a render
-/// read, a handle writes, and none names the framework's own tables.
+/// read, a handle writes, and none names the framework's own tables. What
+/// a literal that goes on with another runs is not in its first word, as in
+/// `"INSERT INTO a " ++ "SELECT ..."`: the statement is read whole where it
+/// is given to the database (`annotation_native_sql.zig`).
 fn sql_check(
     diagnostics: *Diagnostics,
     ann: Annotation,
@@ -2928,7 +2939,8 @@ fn sql_check(
     sql: []const u8,
 ) void {
     const span = Span.of(content, sql);
-    const refused: ?Kind = switch (ann.phase) {
+    const goes_on = sql_goes_on(content[0 .. span.start - 1]);
+    const refused: ?Kind = if (goes_on) null else switch (ann.phase) {
         .prefetch => if (sql_starts_with_select(sql)) null else .prefetch_sql_not_select,
         .render => if (sql_starts_with_select(sql) or !mistakes.sql_write_shaped(sql))
             null
@@ -2944,6 +2956,20 @@ fn sql_check(
         diagnostics.add(diagnostic.make(.sql_names_reserved_table, ann.file_index, span, .{
             .annotation = ann.span,
         }));
+    }
+}
+
+/// Whether a literal goes on with the text before it: what stands `before`
+/// it ends in `++`, with nothing between but white space and comments.
+fn sql_goes_on(before: []const u8) bool {
+    var rest = before;
+    // Each turn leaves a line out.
+    while (true) {
+        rest = std.mem.trimRight(u8, rest, " \t\r\n");
+        if (std.mem.endsWith(u8, rest, "++")) return true;
+        const line = if (std.mem.lastIndexOfScalar(u8, rest, '\n')) |end| end + 1 else 0;
+        const comment = std.mem.indexOfPos(u8, rest, line, "//") orelse return false;
+        rest = rest[0..comment];
     }
 }
 

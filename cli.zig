@@ -48,11 +48,11 @@ const toolchain = @import("src/toolchain.zig");
 const data_folder = @import("src/data_folder.zig");
 const pack_start = @import("src/pack_start.zig");
 const dev_machine = @import("src/dev_machine.zig");
+const FileWatcher = @import("src/file_watcher.zig").FileWatcher;
 const build_lock = @import("src/build_lock.zig");
 const compile_record = @import("src/compile_record.zig");
 const compile_record_feed = @import("src/compile_record_feed.zig");
 const compile_way = @import("src/compile_way.zig");
-const check_folders = @import("src/check_folders.zig");
 const check_none = @import("src/check_none.zig");
 const check_units = @import("src/check_units.zig");
 const repl = @import("src/repl_command.zig");
@@ -1058,6 +1058,7 @@ fn project_generate(
 
     const allocator = arena.allocator();
 
+    if (toolchain.paths_refused(stderr)) return error.ProjectRefused;
     // What the project's folder says, before anything is written in it.
     const settings = settings_read(allocator) orelse return error.ProjectRefused;
     const body_max = parse_body_max(&settings) orelse return error.ProjectRefused;
@@ -2206,7 +2207,7 @@ fn cmd_dev(gpa: std.mem.Allocator, args: DevArgs) !void {
         if (generate_only()) return;
         // Watched from before the first compile, which takes the longest:
         // a file saved during it is a change the loop below then finds.
-        watcher = try FileWatcher.init(gpa, actions_dir);
+        watcher = try FileWatcher.init(gpa, std.fs.cwd(), actions_dir);
         // Before what takes the longest: with nothing said it looks stuck.
         try stdout.writeAll("building\n");
         try server_compile(gpa, .server, .Debug, .baseline);
@@ -3244,6 +3245,7 @@ const guide_pages = pages: {
         "changing-a-live-site.md",
         "cron.md",
         "failures.md",
+        "few-errors-to-handle.md",
         "files.md",
         "forms.md",
         "level-choosing.md",
@@ -3328,244 +3330,4 @@ fn install_signal_handlers() void {
 
 fn signal_handler(_: c_int) callconv(.C) void {
     shutdown_requested.store(true, .release);
-}
-
-// =============================================================
-// File watcher — inotify (Linux) or stat polling (macOS)
-// =============================================================
-
-/// What the watcher asks the kernel to tell it of a directory: every
-/// way a file in it comes, goes or changes. A file written in place
-/// (`MODIFY`), made or removed (`CREATE`, `DELETE`), and renamed into
-/// or out of it (`MOVED_TO`, `MOVED_FROM`): an editor that saves by
-/// writing a temporary file and renaming it over the old one, `mv`, and
-/// `git checkout` make only the last two.
-const watch_mask: u32 = if (builtin.os.tag == .linux)
-    std.os.linux.IN.MODIFY | std.os.linux.IN.CREATE | std.os.linux.IN.DELETE |
-        std.os.linux.IN.MOVED_TO | std.os.linux.IN.MOVED_FROM
-else
-    0;
-
-/// The project's own files (`src/annotation_files.zig`): the build
-/// compiles them in, so a change to one is a change.
-const watch_assets = "assets";
-/// Its plugins, each folder but their tests, which are not built.
-const watch_plugins = plugins_dir;
-/// The project's tables (`src/annotation_migrations.zig`), as well.
-const watch_migrations = annotation_migrations.migrations_dir;
-const watch_schema = annotation_migrations.schema_name;
-
-const FileWatcher = struct {
-    inotify_fd: if (builtin.os.tag == .linux) i32 else void,
-    /// The project's directory itself: watched for `assets`, `plugins`,
-    /// `migrations` and `schema.sql` being made, renamed or removed, and
-    /// for nothing else (the server writes its database and its logs
-    /// there). `schema.sql` has a watch of its own for a save in place.
-    project_watch: i32,
-    gpa: std.mem.Allocator,
-    path: []const u8,
-    last_mtime: i128,
-
-    fn init(gpa: std.mem.Allocator, path: []const u8) !FileWatcher {
-        if (builtin.os.tag == .linux) {
-            const fd = try std.posix.inotify_init1(0); // blocking
-            const project_watch = try std.posix.inotify_add_watch(
-                fd,
-                ".",
-                std.os.linux.IN.CREATE | std.os.linux.IN.DELETE |
-                    std.os.linux.IN.MOVED_TO | std.os.linux.IN.MOVED_FROM,
-            );
-            var watcher: FileWatcher = .{
-                .inotify_fd = fd,
-                .project_watch = project_watch,
-                .gpa = gpa,
-                .path = path,
-                .last_mtime = 0,
-            };
-            try watcher.watch_trees(true);
-            return watcher;
-        } else {
-            // macOS: no inotify. Use stat polling (walks subdirs naturally).
-            return .{
-                .inotify_fd = {},
-                .project_watch = 0,
-                .gpa = gpa,
-                .path = path,
-                .last_mtime = project_mtime(path) catch 0,
-            };
-        }
-    }
-
-    /// Watch every directory of the source tree, of `plugins/` and of
-    /// `assets/` as they are now. Asked again whenever a directory comes or goes: a
-    /// watch of a directory already watched is the same watch.
-    fn watch_trees(self: *FileWatcher, first: bool) !void {
-        if (builtin.os.tag != .linux) return;
-        add_watches_recursive(self.inotify_fd, self.gpa, self.path) catch |err| {
-            // The source directory is there when `dev` starts.
-            if (first) return err;
-        };
-        for ([_][]const u8{ watch_plugins, watch_assets, watch_migrations }) |tree| {
-            add_watches_recursive(self.inotify_fd, self.gpa, tree) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => if (first) return err,
-            };
-        }
-        const modified = std.os.linux.IN.MODIFY;
-        _ = std.posix.inotify_add_watch(self.inotify_fd, watch_schema, modified) catch |err| {
-            switch (err) {
-                error.FileNotFound => {},
-                else => if (first) return err,
-            }
-        };
-    }
-
-    /// Wait for a file change. Returns true if a change was detected,
-    /// false if the timeout expired without a change.
-    fn wait(self: *FileWatcher, timeout_ms: i32) bool {
-        if (builtin.os.tag == .linux) {
-            // Poll the inotify fd with a timeout.
-            var fds = [_]std.posix.pollfd{.{
-                .fd = self.inotify_fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const n = std.posix.poll(&fds, timeout_ms) catch return false;
-            if (n == 0) return false; // timeout
-            var changed = self.drain_and_update_watches();
-            // Brief pause to coalesce rapid saves (editor write + rename),
-            // then drain what arrived during it: one save is one change,
-            // not two rebuilds.
-            std.time.sleep(200 * std.time.ns_per_ms);
-            if (std.posix.poll(&fds, 0) catch 0 > 0) {
-                if (self.drain_and_update_watches()) changed = true;
-            }
-            return changed;
-        } else {
-            // macOS: poll every second, up to timeout.
-            const iterations: u32 = if (timeout_ms < 0) std.math.maxInt(u32) else blk: {
-                const t: u32 = @intCast(timeout_ms);
-                break :blk @intCast(@divTrunc(t, 1000) + 1);
-            };
-            for (0..iterations) |_| {
-                std.time.sleep(1 * std.time.ns_per_s);
-                const new_mtime = project_mtime(self.path) catch continue;
-                if (new_mtime != self.last_mtime) {
-                    self.last_mtime = new_mtime;
-                    return true;
-                }
-            }
-            return false;
-        }
-    }
-
-    /// Drain inotify events: whether any is a change to what is
-    /// watched. An event of a directory (made, removed, renamed, in
-    /// either tree or `assets` itself) has the trees watched again.
-    fn drain_and_update_watches(self: *FileWatcher) bool {
-        if (builtin.os.tag != .linux) return false;
-        var changed = false;
-        var directories = false;
-        var buf: [4096]u8 align(@alignOf(std.os.linux.inotify_event)) = undefined;
-        while (true) {
-            const len = std.posix.read(self.inotify_fd, &buf) catch break;
-            if (len == 0) break;
-
-            var offset: usize = 0;
-            while (offset < len) {
-                const event: *const std.os.linux.inotify_event = @alignCast(@ptrCast(&buf[offset]));
-                offset += @sizeOf(std.os.linux.inotify_event) + event.len;
-                if (event.wd == self.project_watch) {
-                    // Of the project's directory, only what the build
-                    // reads there.
-                    const name = event.getName() orelse continue;
-                    const watched = std.mem.eql(u8, name, watch_plugins) or
-                        std.mem.eql(u8, name, watch_assets) or
-                        std.mem.eql(u8, name, watch_migrations) or
-                        std.mem.eql(u8, name, watch_schema);
-                    if (!watched) continue;
-                    directories = true;
-                    changed = true;
-                    continue;
-                }
-                changed = true;
-                if (event.mask & std.os.linux.IN.ISDIR != 0) directories = true;
-            }
-
-            // Non-blocking: check if more events available.
-            var poll_fds = [_]std.posix.pollfd{.{
-                .fd = self.inotify_fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            const ready = std.posix.poll(&poll_fds, 0) catch break;
-            if (ready == 0) break;
-        }
-        if (directories) self.watch_trees(false) catch {};
-        return changed;
-    }
-};
-
-/// Recursively add inotify watches on a directory and all subdirectories.
-fn add_watches_recursive(fd: i32, gpa: std.mem.Allocator, root: []const u8) !void {
-    // Watch the root directory itself.
-    const root_z = try gpa.dupeZ(u8, root);
-    defer gpa.free(root_z);
-
-    _ = try std.posix.inotify_add_watch(fd, root_z, watch_mask);
-
-    // Walk subdirectories.
-    var dir = std.fs.cwd().openDir(root, .{ .iterate = true }) catch return;
-    defer dir.close();
-
-    var walker = dir.walk(gpa) catch return;
-    defer walker.deinit();
-
-    while (walker.next() catch null) |entry| {
-        if (entry.kind != .directory) continue;
-        // `check` plays them, and the build reads none of them.
-        if (std.mem.eql(u8, root, watch_plugins) and check_folders.in_tests(entry.path)) continue;
-        const sub_path = std.fmt.allocPrintZ(gpa, "{s}/{s}", .{ root, entry.path }) catch continue;
-        defer gpa.free(sub_path);
-
-        _ = std.posix.inotify_add_watch(fd, sub_path, watch_mask) catch continue;
-    }
-}
-
-/// Get the most recent mtime of any source file in a directory (recursive).
-fn get_dir_mtime(path: []const u8) !i128 {
-    var dir = try std.fs.cwd().openDir(path, .{ .iterate = true });
-    defer dir.close();
-
-    var walker = try dir.walk(std.heap.page_allocator);
-    defer walker.deinit();
-
-    var max_mtime: i128 = 0;
-    while (try walker.next()) |entry| {
-        if (entry.kind != .file) continue;
-        const stat = dir.statFile(entry.path) catch continue;
-        const mtime = stat.mtime;
-        if (mtime > max_mtime) max_mtime = mtime;
-    }
-    return max_mtime;
-}
-
-/// The latest change of the source tree, of the plugins and of the
-/// project's tables.
-fn project_mtime(path: []const u8) !i128 {
-    return @max(
-        try get_dir_mtime(path),
-        get_dir_mtime(watch_plugins) catch 0,
-        get_dir_mtime(watch_migrations) catch 0,
-        get_file_mtime(watch_schema),
-    );
-}
-
-/// Get mtime of a single file (0 if not found).
-fn get_file_mtime(path: []const u8) i128 {
-    const file = std.fs.cwd().openFile(path, .{}) catch return 0;
-    defer file.close();
-
-    const stat = file.stat() catch return 0;
-    return stat.mtime;
 }

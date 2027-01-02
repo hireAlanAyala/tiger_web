@@ -1,6 +1,6 @@
-//! A build says which files it is made of, at most 150 at a time, and is
-//! told which of them nobody has read yet, and of which of those the source
-//! is there already.
+//! A build says which files it is made of, and which readings that are of no
+//! file (`limits.Reading`), at most 150 at a time. It is told which of them
+//! nobody has read yet, and of which of those the source is there already.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -19,7 +19,13 @@ pub const Status = enum {
     named_other,
 };
 
-const BuildRow = struct { files: u32, sealed: bool, named: u32 };
+const BuildRow = struct {
+    files: u32,
+    plans: u32,
+    sealed: bool,
+    named: u32,
+    named_plans: u32,
+};
 /// Of the files in the request, those the build has named already, and how
 /// many of them with the same text.
 const BeforeRow = struct { count: u32, same: u32 };
@@ -42,7 +48,7 @@ const Named = [2][]const u8;
 
 /// Room to read a request's body in, and the list in the handle: twice the
 /// most a body is, and the two slices of each file.
-const body_memory = 2 * 16_384 + 4 * 1024 * @sizeOf(Named);
+const body_memory = 2 * limits.body_bytes_max + 4 * 1024 * @sizeOf(Named);
 
 // [route] .name_files
 // match POST /builds/:id/names
@@ -53,7 +59,9 @@ pub fn route(params: t.RouteParams, body: []const u8) ?t.Message {
     const sent = std.json.parseFromSliceLeaky(Body, memory.allocator(), body, .{}) catch
         return null;
     const files = std.json.stringifyAlloc(memory.allocator(), sent.files, .{}) catch return null;
-    return t.Message.init(.name_files, params.get("id"), Data{ .files = files });
+    const data: Data = .{ .files = files };
+    if (!limits.data_fits(data)) return null;
+    return t.Message.init(.name_files, params.get("id"), data);
 }
 
 // [prefetch] .name_files
@@ -61,8 +69,11 @@ pub fn prefetch(ctx: Request, storage: *t.Storage) t.Queries(Prefetch) {
     return .{
         .build = storage.query(
             BuildRow,
-            "SELECT files, sealed, (SELECT count(*) FROM named WHERE named.build = builds.build " ++
-                "AND substr(path, 1, 1) <> ':') AS named FROM builds WHERE id = ?1",
+            "SELECT files, plans, sealed, " ++
+                "(SELECT count(*) FROM named WHERE named.build = builds.build " ++
+                "AND substr(path, 1, 1) <> ':') AS named, " ++
+                "(SELECT count(*) FROM named WHERE named.build = builds.build " ++
+                "AND substr(path, 1, 6) = ':plan/') AS named_plans FROM builds WHERE id = ?1",
             .{ctx.id},
         ),
         .before = storage.query(
@@ -103,8 +114,10 @@ pub fn handle(ctx: Context, db: *t.Db) t.HandleResult {
     ) catch unreachable;
     if (files.len == 0) return .{ .status = .malformed };
     if (files.len > limits.names_max) return .{ .status = .too_many };
+    var counts = std.EnumArray(limits.Reading, u32).initFill(0);
     for (files, 0..) |file, place| {
-        if (!limits.path_valid(file[0])) return .{ .status = .path_refused };
+        const reading = limits.reading_of(file[0]) orelse return .{ .status = .path_refused };
+        counts.getPtr(reading).* += 1;
         if (!limits.hash_valid(file[1])) return .{ .status = .malformed };
         for (files[0..place]) |before| {
             if (std.mem.eql(u8, before[0], file[0])) return .{ .status = .path_twice };
@@ -116,13 +129,17 @@ pub fn handle(ctx: Context, db: *t.Db) t.HandleResult {
     assert(before.count <= files.len);
     assert(ctx.prefetched.unread.len <= files.len);
     assert(build.named <= build.files);
+    assert(build.named_plans <= build.plans);
     if (before.count > 0) {
         // The same request again, whose answer was lost: it is answered
         // again. Another text under a name would change the build.
         if (before.same == files.len) return .{ .status = .ok };
         return .{ .status = .named_other };
     }
-    if (files.len > build.files - build.named) return .{ .status = .too_many };
+    if (counts.get(.file) > build.files - build.named) return .{ .status = .too_many };
+    if (counts.get(.plan) > build.plans - build.named_plans) return .{ .status = .too_many };
+    // Its name is its key, so no build has the numbers twice.
+    assert(counts.get(.operations) <= 1);
 
     // Every file is written, or none, and none to a sealed build.
     db.execute(

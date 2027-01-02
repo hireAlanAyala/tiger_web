@@ -125,6 +125,29 @@ const zig_archive_size_max = 128 * 1024 * 1024;
 /// between while they are being written.
 const partial_infix = ".partial-";
 
+/// Whether a variable that names a path names one that is not whole, which
+/// is said. Asked before a build begins: a command works from the project's
+/// folder, which need not be the one it was typed in, so the same words
+/// would name another folder.
+pub fn paths_refused(writer: anytype) bool {
+    for ([_][:0]const u8{ env_cache, env_zig }) |name| {
+        const path = std.posix.getenv(name) orelse continue;
+        if (path_refused(writer, name, path)) return true;
+    }
+    return false;
+}
+
+fn path_refused(writer: anytype, name: []const u8, path: []const u8) bool {
+    if (std.fs.path.isAbsolute(path)) return false;
+    command_error.write(writer, .path_relative, "{s} is not a whole path, from `/`\n" ++
+        "  = cause: it is `{s}`\n" ++
+        "  = why: a command works from the project's folder, wherever it is typed, so this " ++
+        "may name another folder than you mean\n" ++
+        "  = help: write it from `/`: {s}=\"$PWD/{s}\" names the one in the folder you " ++
+        "are in\n", .{ name, path, name, path }) catch {};
+    return true;
+}
+
 /// The CLI's cache directory, created if it is not there. The caller
 /// owns the handle.
 pub fn cache_open(arena: std.mem.Allocator) !struct { dir: std.fs.Dir, path: []const u8 } {
@@ -1066,4 +1089,18 @@ test "source_ensure: a broken archive leaves nothing behind" {
 
     var entries = tmp.dir.iterate();
     try std.testing.expectEqual(@as(?std.fs.Dir.Entry, null), try entries.next());
+}
+
+test "paths_refused: a relative path of a variable is said, and no other" {
+    var said = std.ArrayList(u8).init(std.testing.allocator);
+    defer said.deinit();
+
+    try std.testing.expect(!path_refused(said.writer(), env_cache, "/var/cache"));
+    try std.testing.expectEqual(0, said.items.len);
+    for ([_][]const u8{ "cache", "./cache", "~/cache", "" }) |path| {
+        said.clearRetainingCapacity();
+        try std.testing.expect(path_refused(said.writer(), env_cache, path));
+        try std.testing.expect(std.mem.startsWith(u8, said.items, "error[path_relative]: " ++
+            env_cache ++ " is not a whole path"));
+    }
 }

@@ -1855,6 +1855,41 @@ test "sql: SqlStringIterator skips non-SQL strings" {
     try std.testing.expect(iter.next() == null);
 }
 
+test "sql: a literal that goes on with another is not judged by its first word" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    const head = "// [handle] .a\npub fn handle(ctx: C, db: *t.Db) t.HandleResult {\n" ++
+        "    db.execute(";
+    const tail = ", .{}, .{});\n    return .{ .status = .ok };\n}\n";
+    const cases = [_]struct { []const u8, ?scanner.Kind }{
+        .{ "\"INSERT INTO a (id) \" ++ \"SELECT id FROM b\"", null },
+        .{ "\"INSERT INTO a (id) \" ++\n        \"SELECT id FROM b\"", null },
+        .{ "insert ++ // http://why\n        // and more\n        \"SELECT id FROM b\"", null },
+        // The first says what it is.
+        .{ "\"SELECT id \" ++ \"FROM b\"", .handle_sql_not_write },
+        // Another argument goes on with nothing.
+        .{ "\"INSERT INTO a VALUES (1)\", \"SELECT 1\"", .handle_sql_not_write },
+        // The framework's tables are named in any part.
+        .{
+            "\"INSERT INTO a (id) \" ++ \"SELECT 1 FROM framework_log\"",
+            .sql_names_reserved_table,
+        },
+    };
+    for (cases) |case| {
+        const sql, const expected = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const content = try std.mem.concat(arena, u8, &.{ head, sql, tail });
+        var diagnostics: build_diagnostic.List = .{};
+        var annotations = std.ArrayList(Annotation).init(arena);
+        _ = try scanner.file_scan(arena, &diagnostics, 0, content, "src/a.zig", &annotations);
+        scanner.sql_strings_check(&diagnostics, annotations.items[0], content, '"');
+        try std.testing.expectEqual(@intFromBool(expected != null), diagnostics.errors_total);
+        if (expected) |kind| try std.testing.expectEqual(kind, diagnostics.errors[0].kind);
+    }
+}
+
 test "sql: SqlStringIterator scoped to function body" {
     // Two functions — SQL in the second must not be found when scanning the first.
     const content =

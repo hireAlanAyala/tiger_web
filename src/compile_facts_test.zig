@@ -202,6 +202,7 @@ test "compile facts: numbers, which are in databases, stay what they are" {
         \\route_value 12: not_followed 1 path_parameter 2 body_field 3 query_parameter 4 no_id 5
         \\asked 13: queries 1 loop 2 sql_built 3 sometimes 4 database_given 5 queries_many 6
     ++ " parameter 7 returned_object 8\n" ++
+        \\numbered 14:
         \\mutation 34: yes 1 no 2 unknown 3
         \\plan 32: one_trip 1 loop 2 sql_built 3 sometimes 4 database_given 5 queries_many 6
     ++ " parameter 7 returned_object 8 route 9 keys 10\n" ++
@@ -251,6 +252,7 @@ fn view_random(comptime View: type, arena: std.mem.Allocator, prng: *PRNG) !View
     inline for (@typeInfo(View).@"struct".fields) |field| {
         @field(view, field.name) = switch (field.type) {
             bool => prng.boolean(),
+            u16 => prng.int(u16),
             u32 => prng.int(u32),
             ?u32 => if (prng.boolean()) prng.int(u32) else null,
             i64 => @bitCast(prng.int(u64)),
@@ -366,6 +368,136 @@ test "compile facts: what is written is read back, in one list or several" {
         const whole = try facts.json_lists(arena, &file, @intCast(text.len));
         try testing.expectEqual(1, whole.len);
         try testing.expectEqualStrings(text, whole[0]);
+    }
+}
+
+/// Facts as a file has them: trees, one after the other, each whole.
+fn trees_random(arena: std.mem.Allocator, prng: *PRNG, count: u32) ![]const Fact {
+    const list = try arena.alloc(Fact, count);
+    var tree: u32 = 0;
+    for (list, 0..) |*fact, seq| {
+        fact.* = try fact_random(arena, prng, list[tree..seq]);
+        if (fact.under == facts.none) tree = @intCast(seq) else fact.under += tree;
+    }
+    return list;
+}
+
+fn tree_count(list: []const Fact) u32 {
+    var count: u32 = 0;
+    for (list) |*fact| count += @intFromBool(fact.under == facts.none);
+    return count;
+}
+
+test "compile facts: parts of whole trees are the file's facts, and hash to the same" {
+    var prng = PRNG.from_seed_testing();
+    var cut: u32 = 0;
+    var long: u32 = 0;
+    for (0..300) |round| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+
+        const arena = arena_state.allocator();
+        var file = file_empty;
+        // First a tree alone that has room, so that no seed goes without one.
+        const count = if (round == 0) 1 else prng.int_inclusive(u32, 60);
+        file.facts = try trees_random(arena, &prng, count);
+        const bytes_max = if (round == 0) 6000 else prng.range_inclusive(u32, 300, 6000);
+        const parts = facts.parts_cut(arena, file.facts, bytes_max) catch |err| {
+            try testing.expectEqual(error.TreeTooLong, err);
+            continue;
+        };
+        if (parts.len > 1) cut += 1;
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var done: u32 = 0;
+        for (parts, 0..) |*part, index| {
+            try testing.expectEqual(done, part.first);
+            if (file.facts.len > 0) try testing.expectEqual(facts.none, part.facts[0].under);
+            const lists = try facts.part_json_lists(arena, part, 65_535);
+            try testing.expectEqual(1, lists.len);
+            // With a comma for the last: it has two brackets and one comma less.
+            try testing.expect(lists[0].len - 1 <= bytes_max);
+            if (part.first == 0 and tree_count(part.facts) == 1) {
+                // With a byte less than it takes, a tree alone is too long. Only
+                // the first: a later one is written with its place in the file,
+                // and would take less as the first.
+                try testing.expectError(
+                    error.TreeTooLong,
+                    facts.parts_cut(arena, part.facts, @intCast(lists[0].len - 2)),
+                );
+                long += 1;
+            }
+            const back = try facts.part_json_read(arena, part.first, lists);
+            try testing.expectEqualDeep(part.*, back);
+            facts.part_hash(&hasher, &back);
+            for (back.facts, file.facts[done..][0..back.facts.len]) |ours, whole| {
+                var same = ours;
+                if (same.under != facts.none) same.under += done;
+                try testing.expectEqualDeep(whole, same);
+            }
+            done += @intCast(back.facts.len);
+            // Read as if it began elsewhere, it is refused.
+            if (back.facts.len > 0) try testing.expectError(
+                error.FactsDamaged,
+                facts.part_json_read(arena, part.first + 1, lists),
+            );
+            if (index + 1 == parts.len) continue;
+            // The next part's first tree had no room.
+            const next = &parts[index + 1];
+            const tree = for (next.facts[1..], 1..) |fact, end| {
+                if (fact.under == facts.none) break end;
+            } else next.facts.len;
+            const first = try facts.part_json_lists(arena, &.{
+                .first = next.first,
+                .facts = next.facts[0..tree],
+            }, 65_535);
+            try testing.expect(lists[0].len - 1 + first[0].len - 1 > bytes_max);
+        }
+        try testing.expectEqual(file.facts.len, done);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        try testing.expectEqual(file.hash(), std.mem.readInt(u128, digest[0..16], .big));
+    }
+    try testing.expect(cut > 0);
+    try testing.expect(long > 0);
+
+    // A fact under one before the part is of no part.
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const under = "[[5,10,3,0,0,4,0,3,1,0,\"a\",\"Date\",\"\"]]";
+    try testing.expectError(
+        error.FactsDamaged,
+        facts.part_json_read(arena_state.allocator(), 5, &.{under}),
+    );
+}
+
+test "compile facts: a tree that was left is not gone back to" {
+    const place: facts.Place = .{
+        .lifecycle = .handle,
+        .start = 0,
+        .end = 3,
+        .line = 1,
+        .action = "a",
+    };
+    var fact = facts.annotation_fact(
+        place,
+        .{ .binds = .function, .comment_refused = false, .function = "handle" },
+    );
+    for ([_]struct { under: []const u32, whole: bool }{
+        .{ .under = &.{}, .whole = true },
+        .{ .under = &.{facts.none}, .whole = true },
+        .{ .under = &.{ facts.none, 0, 1, 0, facts.none, 4 }, .whole = true },
+        .{ .under = &.{0}, .whole = false },
+        .{ .under = &.{ facts.none, 0, facts.none, 1 }, .whole = false },
+        .{ .under = &.{ facts.none, facts.none, 0 }, .whole = false },
+    }) |case| {
+        var list: [6]Fact = undefined;
+        for (case.under, list[0..case.under.len]) |under, *to| {
+            fact.under = under;
+            to.* = fact;
+        }
+        try testing.expectEqual(case.whole, facts.trees_whole(list[0..case.under.len]));
     }
 }
 

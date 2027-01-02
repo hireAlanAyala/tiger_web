@@ -1,8 +1,7 @@
-//! The generated files of a sealed build, made of its facts and its other
-//! inputs, which are texts from outside: which number each action has, how
-//! the project is built, and what follows from more than one file. What a
-//! caller can have wrong in them is an answer here. What holds of every build
-//! is asserted.
+//! The generated files of a sealed build, made of its readings (each file's
+//! facts, which number each action has, and what follows from more than one
+//! file) and of one text, how the project is built. What a caller can have
+//! wrong in them is an answer here. What holds of every build is asserted.
 //!
 //! Only `std` and its neighbours are imported: `seal_build` takes this file,
 //! and so does what sends it the texts.
@@ -14,10 +13,6 @@ const emit = @import("compile_emit.zig");
 const facts = @import("compile_facts.zig");
 const limits = @import("limits.zig");
 const take = @import("compile_take.zig");
-
-/// A build's other inputs, each a text. `named` has a row for each, under a
-/// name no file has.
-pub const inputs = [_][]const u8{ ":operations", ":options", ":project" };
 
 /// The text of `:options`, as JSON: what is in no source file and decides an
 /// output. Where the project's Zig runs is the build's own (`builds.zig`).
@@ -32,16 +27,19 @@ pub const Given = struct {
     /// Sorted by path, each with its own facts alone.
     files: []const facts.File,
     zig: @FieldType(facts.Options, "zig"),
-    /// The registry, as `operations.json` has it.
-    operations: []const u8,
+    /// The facts of `:operations`.
+    operations: []const facts.Fact,
     options: []const u8,
-    /// What `project_text_write` wrote.
-    project: []const u8,
+    plans: []const Plan,
 };
+
+/// What follows from more than one file, of each file that has any: its path,
+/// and the facts `facts.plan_apart` gives.
+pub const Plan = struct { path: []const u8, facts: []const facts.Fact };
 
 pub const Made = union(enum) {
     made: emit.Texts,
-    /// One of the texts is not what it is to be.
+    /// The options or a plan is not what it is to be.
     input_damaged,
     not_emittable: emit.Unemittable,
     too_large,
@@ -54,11 +52,9 @@ pub fn files_make(arena: std.mem.Allocator, given: *const Given) error{OutOfMemo
         error.OutOfMemory => return error.OutOfMemory,
         error.InputDamaged => return .input_damaged,
     };
-    const registry = registry_read(arena, given.operations) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InputDamaged => return .input_damaged,
-    };
-    const files = project_text_read(arena, given.files, given.project) catch |err| switch (err) {
+    const registry = try arena.alloc(facts.Numbered, given.operations.len);
+    for (given.operations, registry) |*fact, *numbered| numbered.* = facts.numbered_of(fact);
+    const files = plans_join(arena, given.files, given.plans) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InputDamaged => return .input_damaged,
     };
@@ -96,9 +92,13 @@ fn options_read(arena: std.mem.Allocator, text: []const u8) InputError!Options {
     return options;
 }
 
-/// The actions in the order of their numbers. What the numbers and the names
-/// must be is asked of the registry as a whole (`emit.emittable`).
-fn registry_read(arena: std.mem.Allocator, text: []const u8) InputError![]const facts.Numbered {
+/// The facts of `:operations`, of the text `operations.json` holds: in the
+/// order of the numbers. What the numbers and the names must be is asked of
+/// them as a whole (`emit.emittable`).
+pub fn operations_read(
+    arena: std.mem.Allocator,
+    text: []const u8,
+) InputError![]const facts.Fact {
     const json = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{
         .duplicate_field_behavior = .@"error",
     }) catch |err| switch (err) {
@@ -106,72 +106,49 @@ fn registry_read(arena: std.mem.Allocator, text: []const u8) InputError![]const 
         else => return error.InputDamaged,
     };
     if (json != .object) return error.InputDamaged;
-    const registry = try arena.alloc(facts.Numbered, json.object.count());
-    for (registry, json.object.keys(), json.object.values()) |*numbered, name, value| {
+    const list = try arena.alloc(facts.Fact, json.object.count());
+    for (list, json.object.keys(), json.object.values()) |*fact, name, value| {
         if (value != .integer) return error.InputDamaged;
-        numbered.* = .{
+        if (name.len == 0) return error.InputDamaged;
+        fact.* = facts.numbered_fact(facts.place_none, .{
             .name = name,
             .value = std.math.cast(u16, value.integer) orelse return error.InputDamaged,
-        };
+        });
     }
-    std.mem.sort(facts.Numbered, registry, {}, struct {
-        fn less(_: void, a: facts.Numbered, b: facts.Numbered) bool {
-            return a.value < b.value;
+    std.mem.sort(facts.Fact, list, {}, struct {
+        fn less(_: void, a: facts.Fact, b: facts.Fact) bool {
+            return a.number < b.number;
         }
     }.less);
-    return registry;
+    return list;
 }
 
-/// What of `files` follows from more than one of them: of each that has any,
-/// its path on a line, and on the next its facts from the first plan on.
-/// `files` are sorted by path, and each has all its facts.
-pub fn project_text_write(files: []const facts.File, writer: anytype) !void {
-    facts.files_check(files);
-    for (files) |*file| {
-        assert(limits.path_valid(file.path));
-        const own = facts.facts_own(file.facts).len;
-        if (own == file.facts.len) continue;
-        try writer.print("{s}\n", .{file.path});
-        try facts.json_rest_write(file, own, writer);
-        try writer.writeByte('\n');
-    }
-}
-
-/// `files`, each with what `text` adds to it.
-fn project_text_read(
+/// `files`, each with the plan that is of it. Both are sorted by path.
+fn plans_join(
     arena: std.mem.Allocator,
     files: []const facts.File,
-    text: []const u8,
+    plans: []const Plan,
 ) InputError![]const facts.File {
     const whole = try arena.dupe(facts.File, files);
     var next: usize = 0;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    // Ends: each turn takes two lines.
-    while (lines.next()) |path| {
-        // After the last line's end.
-        if (path.len == 0 and lines.peek() == null) return whole;
-        const list = lines.next() orelse return error.InputDamaged;
-        // In the order of the files, so none is there twice.
+    for (plans, 0..) |*plan, index| {
+        if (index > 0) assert(std.mem.lessThan(u8, plans[index - 1].path, plan.path));
         const file = while (next < whole.len) {
             next += 1;
-            if (std.mem.eql(u8, whole[next - 1].path, path)) break &whole[next - 1];
-        } else return error.InputDamaged;
+            if (std.mem.eql(u8, whole[next - 1].path, plan.path)) break &whole[next - 1];
+        } else unreachable; // Of a file of the build, as whoever gives them asked.
         const own = file.facts.len;
-        file.facts = facts.json_rest_read(arena, file.facts, list) catch |err| switch (err) {
+        file.facts = facts.plan_join(arena, file.facts, plan.facts) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.FactsDamaged => return error.InputDamaged,
         };
         if (file.facts.len == own) return error.InputDamaged;
-        // Of the project, and nothing that is a file's own to say.
-        if (file.facts[own].kind != .plan) return error.InputDamaged;
+        // What it says of places in the file is of this one's.
+        for (file.facts[own..]) |*fact| if (fact.end > file.bytes) return error.InputDamaged;
         if (!take.takeable(file.facts)) return error.InputDamaged;
-        for (file.facts[own..]) |*fact| {
-            if (fact.end > file.bytes) return error.InputDamaged;
-        }
         assert(facts.facts_own(file.facts).len == own);
     }
-    // The last line has no end.
-    return error.InputDamaged;
+    return whole;
 }
 
 /// A generated file cut in its parts, each a text of its own: no character is

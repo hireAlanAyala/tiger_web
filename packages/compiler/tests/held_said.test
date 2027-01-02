@@ -1,6 +1,6 @@
 test: a seal says which texts it lacks, and takes two hashes of files the caller holds or none
 
-kissly POST /builds/$build {"files": 2, "zig": 2}
+kissly POST /builds/$build {"files": 2, "zig": 2, "plans": 1}
     -> start_build ok
 kissly POST /builds/$build/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"]]}
     -> name_files ok
@@ -20,35 +20,31 @@ kissly POST /builds/$build/pieces {"text_hash": "d86e0d6f2cb881c0ce86832b8d8dba0
     -> put_piece ok
 kissly POST /builds/$build/files {"path": "src/b.zig", "text_hash": "83f6ad638d897015a0a884539277d9b8", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "d86e0d6f2cb881c0ce86832b8d8dba06", "facts_parts": 1, "facts_bytes": 323, "facts_hash": "c842f371bbb15239af3207b1f4722df1"}
     -> save_file ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
+kissly POST /builds/$build/names {"files": [[":operations", "66dd0521f2fa1b7b41168b0c91456651"]]}
+    -> name_files ok
+kissly POST /builds/$build/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file ok
+kissly POST /builds/$build/names {"files": [[":plan/src/a.zig", "693bb7ddc53a479878ca4fa3b5d66e91"]]}
+    -> name_files ok
+kissly POST /builds/$build/files {"path": ":plan/src/a.zig", "text_hash": "693bb7ddc53a479878ca4fa3b5d66e91", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "b300bf523138ed77440b44b0d1a6eb5a", "facts_parts": 1, "facts_bytes": 254, "facts_hash": "83d0af6ff7054ef61c825fd7b53cee77", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKODNkMGFmNmZmNzA1NGVmNjFjODI1ZmQ3YjUzY2VlNzc=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMiw2LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzMsMzMsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbNCw4LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0="}
+    -> save_file ok
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build inputs_missing
-    shows "inputs_missing 0 1 2"
 kissly POST /builds/$build/pieces {"text_hash": "d3e930dc9cf80a14cd731ebfad4bb45f", "part": 0, "parts": 1, "bytes": 38, "text": "eyJib2R5X21heCI6bnVsbCwiZm9sZGVyIjoiZnJhbWV3b3JrIn0="}
     -> put_piece ok
 kissly POST /builds/$build/texts {"text_hash": "d3e930dc9cf80a14cd731ebfad4bb45f", "bytes": 38, "parts": 1}
     -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
-    -> seal_build inputs_missing
-    shows "inputs_missing 0 2"
-kissly POST /builds/$build/pieces {"text_hash": "e213908439df2209e9931f9c6be69ee6", "part": 0, "parts": 1, "bytes": 24, "text": "eyJyb290IjowLCJnZXRfb3JkZXIiOjF9"}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "e213908439df2209e9931f9c6be69ee6", "bytes": 24, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/pieces {"text_hash": "f1870dc0361c37ab09bdfe0ce647bcfe", "part": 0, "parts": 1, "bytes": 271, "text": "c3JjL2EuemlnCltbMTAsMzIsMiwxLDAsNCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTEsNSwyLDEsMywxMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzEyLDYsMiwxLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxNCw4LDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1dCg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "f1870dc0361c37ab09bdfe0ce647bcfe", "bytes": 271, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe", "held_project": "00000000000000000000000000000000"}
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f", "held_project": "00000000000000000000000000000000"}
     -> seal_build malformed
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe", "held_manifest": "00000000000000000000000000000000"}
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f", "held_manifest": "00000000000000000000000000000000"}
     -> seal_build malformed
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe", "held_project": "00000000000000000000000000000000", "held_manifest": "x"}
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f", "held_project": "00000000000000000000000000000000", "held_manifest": "x"}
     -> seal_build malformed
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe", "held_project": "x", "held_manifest": "00000000000000000000000000000000"}
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f", "held_project": "x", "held_manifest": "00000000000000000000000000000000"}
     -> seal_build malformed
 expect SELECT count(*), (SELECT count(*) FROM outputs), (SELECT sealed FROM builds) FROM named
-    -> 2, 0, 0
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe", "held_project": "00000000000000000000000000000000", "held_manifest": "00000000000000000000000000000000"}
+    -> 4, 0, 0
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f", "held_project": "00000000000000000000000000000000", "held_manifest": "00000000000000000000000000000000"}
     -> seal_build ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build exists

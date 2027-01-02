@@ -563,6 +563,27 @@ test "client_zig: what is no page: SQL, what is compared, a log, an import" {
     try refused("const a = give(\"<\");\n", .client_text_lt_starts_tag, "<");
 }
 
+test "client_zig: what stands in a test is no page, and the page beside it is" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const block = "test \"less\" {\n    const parts = @import(\"parts.zig\");\n" ++
+        "    try expect(parts.less(\"a<b\"));\n" ++
+        "    _ = try std.fmt.bufPrint(&buffer, \"<p title={s}>\", .{a});\n" ++
+        "    const lines =\n        \\\\<b\n    ;\n    _ = lines;\n}\n";
+    const page = comptime printed("<p>{s}</p>");
+    const source = block ++ page ++ block;
+    const found = try read(arena.allocator(), source);
+    try testing.expectEqual(null, found.failure);
+    // A test may import a file that nothing else does.
+    try testing.expectEqual(2, found.imports.len);
+    try testing.expectEqual(3, found.items.len);
+    try testing.expectEqualStrings(source, try accepted(arena.allocator(), source));
+    // Between two tests, a page is held to the rules as ever.
+    const wrong = comptime printed("<p title={s}>x</p>");
+    try refused(block ++ wrong ++ block, .client_hole_unquoted, "{s}");
+}
+
 test "client_zig: a file that does not parse, and one nested too deep" {
     try refused("const a = \"<p>x</p>\"\nconst b = 1;\n", .client_file_not_parsed, "\"");
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

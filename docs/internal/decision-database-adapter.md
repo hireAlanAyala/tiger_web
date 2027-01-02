@@ -29,6 +29,9 @@ us"). Add to it whenever a rule is found to rest on SQLite.
   must guarantee and the tests that hold it. Until SQLite's adapter has a
   maintainer, we do the least: a known way that data is damaged is mended by
   the nearest release that mends it and makes nothing slower.
+- **Databases whose job is to save data, and no others** (owner, 2027-01-02: "more of a thin db").
+  One database for a project. SpacetimeDB and Convex run an application's rules inside them, and
+  would conflict with the server: [which databases fit](which-databases-fit.md).
 
 What holds today with SQLite, and what proves it, is not written here: it is
 in `src/database_guarantees.zig`, and in the page written from it,
@@ -46,7 +49,9 @@ to-dos (owner, 2027-01-01: "db upgrades should go in the db adapter plan").
   a wrong one. SQLite keeps the text `abc` in an INTEGER column, in silence, unless the
   table is marked `STRICT` (tried, 2027-01-01). For SQLite: `kissly new` writes `STRICT`
   tables, the guide says why, and then, if it is wanted, the build asks for it of a new
-  table. A table that is there already is not changed.
+  table. A table that is there already is not changed. Both advisers agreed on 2027-01-02; the
+  steps are in `../plans/tools-missed.md`. An adapter also says whether its database can tell
+  a query's columns and types when the project is built, so that a wrong one is a build error.
 
 ## The three kinds
 

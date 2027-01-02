@@ -32,6 +32,8 @@
 # run first, one at a time; most of the rest run side by side; those
 # that measure time run last, one at a time (gates_first, gates_together
 # and gates_alone, below):
+#   build tidy            what smoke runs of it, before anything is
+#                         compiled but tidy itself
 #   build ci -- smoke     CI's smoke job: fmt --check, check (the shop),
 #                         check (the TypeScript example's project), tidy,
 #                         scripts --help
@@ -172,10 +174,13 @@ tree_of_worktree() {
 }
 
 gates_docs=("build tidy")
-# One at a time: these write generated files into the tree and compare
-# them, and the first also reads the whole tree. Every other gate reads
+# One at a time. `tidy` first and by itself, though smoke runs it too: what
+# it finds most, a line that is too long, is said in seconds, and not after
+# what smoke compiles. The others write generated files into the tree and
+# compare them, and smoke also reads the whole tree. Every other gate reads
 # some of those files, and one read while it is written is cut short.
 gates_first=(
+    "build tidy"
     "build ci -- smoke"
     "build ci -- scan"
     "example"

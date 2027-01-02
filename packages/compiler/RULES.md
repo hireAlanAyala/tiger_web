@@ -10,7 +10,11 @@ What must hold in the record of builds, whoever asks. Each has a test in
    `name_unchanged.test`, `sealed.test`)
 3. A text has one way of being cut in pieces: every piece but the last is
    12,000 bytes. (`one_cut.test`)
-4. A file's facts are saved whole or not at all. (`facts_whole.test`)
+4. A file's facts are saved whole or not at all. Too long for one action,
+   they come in parts of whole trees, each after the one before it, and the
+   file is read by nobody until the last is there and all of them hash to
+   what was said. (`facts_whole.test`, `facts_parts.test`,
+   `facts_parts_wrong.test`)
 5. A build's number is greater than every earlier one. (`numbers_grow.test`)
 6. A reading is never made twice for one path, text, reader and place where
    the project's Zig runs. (`read_once.test`, `read_by_another.test`)
@@ -22,13 +26,16 @@ What must hold in the record of builds, whoever asks. Each has a test in
    `piece_wrong.test`, `read_by_text.test`, `saved_at_once.test`,
    `sent_wrong.test`, `sent_before.test`,
    `sent_before_wrong.test`, `piece_beside.test`)
-8. A build is sealed only when every file it said it has is named, and each
-   was read by the Kissly the build is of. (`seal_refused.test`,
-   `read_by_another.test`)
+8. A build is sealed only when every file it said it has is named, with the
+   numbers of its actions (`:operations`) and as many plans (`:plan/PATH`) as
+   it said, and each of these was read by the Kissly the build is of.
+   (`seal_refused.test`, `names_apart.test`, `read_by_another.test`)
 9. A sealed build has both generated files, made of its own facts and of the
-   three texts it names, and a build that can have none is not sealed.
-   (`files_made.test`, `inputs_refused.test`, `not_emittable.test`,
-   `seal_large.test`)
+   options it names, and a build that can have none is not sealed. The numbers
+   and the plans are facts too, kept as what they are and as nothing else; a
+   plan says which source of its file it is of, and is of no other.
+   (`files_made.test`, `inputs_refused.test`, `apart_saved.test`,
+   `not_emittable.test`, `seal_large.test`)
 
 ## Assumptions
 

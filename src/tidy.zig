@@ -2797,7 +2797,8 @@ fn ci_workflow_mistake(text: []const u8) ?[]const u8 {
 
     // The parts of `ci -- test`: all of them on x86-64, and on arm64 those
     // that say something of the processor.
-    if (mem.count(u8, text, "\n        mode: [test-unit, test-sim, test-compile]\n") != 1 or
+    const parts_x86 = "[test-unit, test-sim, test-compile, test-compile-app]";
+    if (mem.count(u8, text, "\n        mode: " ++ parts_x86 ++ "\n") != 1 or
         mem.count(u8, text, "\n        mode: [test-unit, test-sim]\n") != 1 or
         mem.count(u8, text, "zig build ci -- ${{ matrix.mode }}\n") != 2)
     {
@@ -2990,7 +2991,8 @@ test "tidy ci workflow: a lost part is seen" {
         .{ "'8/8']", "'8/9']" },
         .{ "'8/8']", "'9/8']" },
         .{ "-Dtest-project-part=${{ matrix.part }}", "-Dtest-project-part=1/8" },
-        .{ "mode: [test-unit, test-sim, test-compile]", "mode: [test-unit, test-sim]" },
+        .{ ", test-compile, test-compile-app]", ", test-compile]" },
+        .{ ", test-compile, test-compile-app]", ", test-compile-app]" },
         .{ "mode: [test-unit, test-sim]\n", "mode: [test-unit]\n" },
         .{
             "node-version: '26' }\n" ++ retried ++ "npm ci\n      - run: ./zig/zig build test-pr",

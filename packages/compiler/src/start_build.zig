@@ -10,16 +10,18 @@ const limits = @import("limits.zig");
 
 pub const Status = enum { ok, exists, made_by_other, other_build, malformed, too_many };
 
-const BuildRow = struct { made_by: i64, files: u32, zig: u8 };
+const BuildRow = struct { made_by: i64, files: u32, plans: u32, zig: u8 };
 const HighestRow = struct { build: i64 };
 
 pub const Prefetch = struct { same: ?BuildRow, highest: ?HighestRow };
-pub const Data = struct { files: u32, zig: u8 };
+/// The files of the build, and how many of them have something that follows
+/// from more than one file (`:plan/`).
+pub const Data = struct { files: u32, zig: u8, plans: u32 = 0 };
 
 pub const Request = t.RequestContext(Data);
 pub const Context = t.HandlerContext(Prefetch, Data, Status);
 
-/// Room to read a request's body in: it is two numbers.
+/// Room to read a request's body in: it is three numbers.
 const body_memory = 4096;
 
 // [route] .start_build
@@ -37,7 +39,7 @@ pub fn prefetch(ctx: Request, storage: *t.Storage) t.Queries(Prefetch) {
     return .{
         .same = storage.query(
             BuildRow,
-            "SELECT made_by, files, zig FROM builds WHERE id = ?1",
+            "SELECT made_by, files, plans, zig FROM builds WHERE id = ?1",
             .{ctx.id},
         ),
         .highest = storage.query(
@@ -53,6 +55,7 @@ pub fn handle(ctx: Context, db: *t.Db) t.HandleResult {
     // Where the project's Zig runs: 1 in the server, 2 in a process.
     if (ctx.data.zig != 1 and ctx.data.zig != 2) return .{ .status = .malformed };
     if (ctx.data.files > limits.files_max) return .{ .status = .too_many };
+    if (ctx.data.plans > ctx.data.files) return .{ .status = .malformed };
     // The build is this Kissly's, for it will hold this one's facts. Who
     // asks is told which that is, and compares it with its own.
     const made_by: i64 = @intCast(facts.made_by());
@@ -64,6 +67,7 @@ pub fn handle(ctx: Context, db: *t.Db) t.HandleResult {
         // What the lines above let in, and nothing changed since (rule 2).
         assert(same.files <= limits.files_max);
         if (same.files != ctx.data.files) return .{ .status = .other_build };
+        if (same.plans != ctx.data.plans) return .{ .status = .other_build };
         if (same.zig != ctx.data.zig) return .{ .status = .other_build };
         return .{ .status = .exists };
     }
@@ -77,9 +81,9 @@ pub fn handle(ctx: Context, db: *t.Db) t.HandleResult {
     assert(build > highest);
     // Rule 1: a build begins unsealed, and nobody reads it.
     db.execute(
-        "INSERT INTO builds (build, id, made_by, zig, started, files, sealed, errors) " ++
-            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
-        .{ build, ctx.id, made_by, ctx.data.zig, ctx.now, ctx.data.files },
+        "INSERT INTO builds (build, id, made_by, zig, started, files, plans, sealed, errors) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)",
+        .{ build, ctx.id, made_by, ctx.data.zig, ctx.now, ctx.data.files, ctx.data.plans },
         .{},
     );
     return .{ .status = .ok };

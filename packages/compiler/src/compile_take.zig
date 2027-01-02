@@ -290,6 +290,7 @@ const Taker = struct {
             .annotation => unreachable, // `file_take` cut before it.
             .import, .use => {}, // `listed_nowhere`.
             .table, .column, .constraint, .index, .migration => {},
+            .numbered => unreachable, // Of no file.
         }
     }
 
@@ -639,7 +640,7 @@ fn fact_takeable(list: []const Fact, fact: *const Fact, seq: u32) bool {
         .route_value => phase == .route and route_value_takeable(list, fact, seq),
         .annotation => unreachable, // `takeable` asked it.
         .import, .use => unreachable, // `listed_nowhere`.
-        .table, .column, .constraint, .index, .migration => unreachable,
+        .table, .column, .constraint, .index, .migration, .numbered => unreachable,
     };
 }
 

@@ -72,6 +72,20 @@ many framework tools as fit. Report of any missing tools or awkwardness in all a
   was missing, awkward or wrong. What is worth mending goes to `todo.md`, sorted by whether
   a user of Kissly meets it too.
 
+- [ ] **One helper for texts in parts** (owner, 2027-01-02: "Start the centralized helper. Make sure
+  it's well tested as we will reuse it"): `packages/compiler/src/parts.zig`. It cuts, checks, joins
+  and hashes in steps, knows nothing of the compiler, and takes the place of the copies in six
+  files. It stays in the compiler's project until a second application needs it. Before the lines
+  of each action are kept apart, which will use it.
+- [ ] **Old builds are taken away** (found by the first benchmark, 2027-01-02): 2,000 builds of a
+  project of 37 files took 156 MB, 133 of it whole copies of the generated files. The copies go
+  when lines are kept an action each. What is left still grows with every build. First the rule:
+  which builds go (the newest 1,000 stay), and that a file's reading or an action's lines go only
+  when no kept build names them. Then the step. After projects of any size.
+- [ ] With it: the facts of a file whose last part never came stay for good, as old builds do.
+- [ ] **Measured again when the seal is made in parts**: a small project then takes two requests
+  where it took one.
+
 ## When we stop
 
 - A limit has to change for the compiler alone.

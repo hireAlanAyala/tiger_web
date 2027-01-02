@@ -6,7 +6,7 @@ The docs have four families written by hand, and a fifth written from the code. 
 Each language has a home page, `/typescript`, and its docs, `/typescript/docs/<page>`. A page that shows no code of one language is the same in all of them, so it is kept once, at `/docs/<page>`: the list `SHARED` in `site/build.py`. The build refuses a page on the wrong side of it. The plan and its reasons: `docs/plans/languages-and-addresses.md`.
 
 - **Under the language:** Actions, The page, Constraints, Replay, Don't fail, Testing, Workers, Small workers, Crons, Limits, Dev tools, and every recipe.
-- **Shared:** Why Kissly, Any language (it shows them all), Speed, Promises, Credits, every essay, and the reference.
+- **Shared:** Why Kissly, Any language (it shows them all), Speed, Promises, The database, Credits, every essay, and the reference.
 - **The code is not in the chapter.** A chapter says `<!--CODE crons_clear-->` and the build puts in the language's own file, `snippets/crons_clear/typescript.ts`. A `.txt` there is what a command prints, and an `.html` is put in as it is. The home page does the same.
 - **A recipe holds its code**, because its page is held to its app word for word. So another language has its own copy of it: `site/docs/<language>/recipes/<name>.md`.
 - **A link to another page** is written `#name`, and the build gives it its address.
@@ -21,7 +21,8 @@ No Get started yet: these are public docs for a private alpha.
 
 ## Deep dive
 The real docs. Keeps the reader long term: the full API, rules, limits and tools.
-Pages: Don't fail, Testing, Workers, Small workers, Crons, Limits, Dev tools, Credits.
+Pages: Don't fail, Testing, Workers, Small workers, Crons, The database, Limits, Dev tools, Credits.
+What is deeper than this is no page here: a page ends with one link to it on GitHub (owner, 2027-01-02).
 Later: a page on what goes back to the user (live pages, sessions), under a less web-centric name.
 
 ## Recipes

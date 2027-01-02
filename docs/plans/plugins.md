@@ -140,6 +140,16 @@ Each waits for the one above. **Where it stands in the whole: `roadmap.md`** (ow
 - [ ] **A Zig plugin inside a TypeScript application**, tried from end to end. It
   waits for many languages in one project, which is on hold
   (`many-languages.md`).
+- [ ] **The build reads each plugin file's first line** (owner, 2027-01-02: "Do we require the
+  kissly version in plugins and adapters", then "Yes" to this). Today nothing reads
+  `// from: comments 1, for Kissly 0.1.0, SQLite, 2026-12-29`.
+  - Missing, or not of that form: refused, and the error shows the line to write. It is what a
+    person holds against the author's `FAULTS.md`. `yours.zig` is the project's own and has none.
+  - Another Kissly than `version` in `.framework`, or another database than the project's: said
+    once for a plugin, and not refused. The copy is the developer's, and the build and its tests
+    say what broke.
+  - An adapter is held already: it states its protocol in READY, and the server refuses another.
+    What one from outside states, and the build refuses, is in `todo.md`, "Keeping adapters alive".
 - [ ] Sign-in with a mailed code: the first official plugin.
 - [ ] Sign-in with a passkey, and with Google.
 - [ ] Checkout, as designed below.

@@ -253,7 +253,7 @@ How one runs and how it is read: `../internal/decision-grading-tools.md`. What e
 |---|---|---|
 | **Experiment 3**: the repair application of experiment 2, with the faults that survived. Does `check` find by itself what attackers found by hand? | owner, 2026-12-27 | after experiment 2 |
 | **The Next.js comparison**, with experiment 3: the same brief on both, the same readers, speed under real use, and the same year of changes (mvp-2.md, "Speed under real use") | owner, 2026-12-28 | not designed |
-| **The studio's booking site on both**, and an attacker on each (todo.md, "Case studies") | owner, 2026-12-31 | being designed |
+| **The studio's booking site on both**, and an attacker on each (todo.md, "Case studies") | owner, 2026-12-31 | built and judged once, level; again from scratch later (owner, 2027-01-02) |
 | **Experiment 4**: the owner's own application, on a real server. Before anyone puts a site online that matters | owner, 2026-12-27 | after experiment 3 |
 | **Kissly as a small part of a larger application** | owner, 2026-12-31 | not begun; below |
 | **The long test whose right answer comes from git**, and actions that cheat (todo.md) | owner, 2026-12-31 | not designed |

@@ -918,6 +918,11 @@ fn difference_head_write(
     try out.print("\n  {s}\n", .{code.meaning()});
 }
 
+/// What no count here holds: "skipped 0" is of the calls in the file, and a
+/// busy server leaves some out of it (`failure_records_per_tick_max`).
+const unrecorded_text = "calls the server had no room to keep are not in this file: " ++
+    "its log counts them\n";
+
 /// `--all`'s counts: what was replayed, what was skipped and why.
 fn summary_write(out: anytype, tally: *const Tally, again: []const u8) !void {
     if (tally.different > all_differences_shown_max) {
@@ -946,6 +951,8 @@ fn summary_write(out: anytype, tally: *const Tally, again: []const u8) !void {
         const reason = std.EnumArray(Unreplayable, u32).Indexer.keyForIndex(index);
         try out.print("  skipped {d}: {s}\n", .{ count, reason.summary() });
     }
+    // The file has no word of them (docs/plans/todo.md, "replay --all").
+    if (tally.same + tally.different > 0) try out.writeAll(unrecorded_text);
     if (tally.different > 0) {
         if (by_code.get(.same) > 0) {
             try out.print("{d} differ with the handlers that were recorded: a handler depends " ++
@@ -1879,6 +1886,9 @@ test "replay: a difference is said with whether the handlers were the recorded o
     try summary_write(output.writer(), &tally, "app.db");
     try testing.expect(std.mem.indexOf(u8, output.items, "replayed 7: 3 same, 4 different " ++
         "(1 with the handlers recorded, 3 with handlers changed since); skipped 0\n") != null);
+    // Nothing skipped is not "every call was here".
+    try testing.expect(std.mem.indexOf(u8, output.items, "skipped 0\n" ++
+        unrecorded_text) != null);
     try testing.expect(std.mem.indexOf(u8, output.items, "1 differ with the handlers that " ++
         "were recorded") != null);
     try testing.expect(std.mem.indexOf(u8, output.items, "3 differ with handlers changed") != null);

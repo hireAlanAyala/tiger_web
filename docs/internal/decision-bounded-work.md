@@ -215,3 +215,6 @@ Left, and small:
   cuts a text longer than its field, with a warning; `queries_max` does not bind them.
 - The buffer for a prefetch's queries, 128 KB a slot, is used only when a request takes
   two trips. It could share the answer's buffer: the two are never needed at once.
+
+What the limits did to an application of our own, good and bad:
+`rules-that-shaped-the-compiler.md`.

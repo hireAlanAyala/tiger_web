@@ -863,6 +863,7 @@ different: 9c1d0e4f2a7b48c6b3e5d1f0a2c4e6b8 CALL 1 .count_seen(5), recorded 2026
     now           <p>seen=1</p>
 replayed 13: 12 same, 1 different (1 with the handlers recorded, 0 with handlers changed since); skipped 1
   skipped 1: a worker's run (never replayed)
+calls the server had no room to keep are not in this file: its log counts them
 1 differ with the handlers that were recorded: a handler depends on something it
 was not given: state kept at the top of a module, the environment, a file it reads.
 Each CALL ran in a process of its own. Replay one alone to see its handlers' output:
@@ -877,6 +878,9 @@ at; after an edit, a record of before may differ because of it.
 What your handlers print is not shown: replay the one named, alone,
 to see it (`kissly replay --data=../shop-test 9c1d0e4f`). A record that cannot
 be replayed (the table below) is skipped and counted, not an error.
+A very busy server leaves some calls out of the file, and the counts
+cannot include those. Its log says how many: `failure records: 12
+dropped in one tick`.
 
 Each request has 10 seconds: the 5 a handler is given live, and 5 to
 start its node process. A handler that runs forever only when replayed

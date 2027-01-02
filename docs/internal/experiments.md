@@ -91,6 +91,7 @@ Both look at shared memory without a rest: the fastest way known on two processo
 | A year of changes to it (28 Dec) | Four requests passed every hidden test; no old booking lost | Parked at request 5 | The owner takes it up | [decision-grading-tools](decision-grading-tools.md) |
 | A second agent only for tests (28 Dec) | A changed rule: one gap closed, 38% more tokens. A large feature: 4 faults, 3 without it | Not standard | Two or three more runs of both ways | [specialist-agents](../plans/specialist-agents.md) |
 | Four readers, one for each part (28 Dec) | Under four minutes. Six rules they called untested were broken, and all 127 tests passed. They named 2 of the next attack's 8 finds | A step of the level Serious | - | [mvp-2](../plans/mvp-2.md) |
+| The studio's booking site, built on Kissly and on Next.js from one brief (31 Dec) | Of 76 hidden scenarios 72 and 73 held, twice each. Rules broken: 2 and 1. 334,000 output tokens against 265,000. One build each: chance | Level. No attacker and no speed run yet | Built from scratch, twice on each side, once a sign-out ends the sign-in | [todo](../plans/todo.md), "Case studies" |
 
 ## What to try next
 

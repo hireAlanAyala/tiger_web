@@ -130,6 +130,7 @@ comptime {
     _ = @import("neutral_paths.zig");
     _ = @import("xz_stream.zig");
     _ = @import("dev_machine.zig");
+    _ = @import("file_watcher.zig");
     _ = @import("project_guide.zig");
     _ = @import("project_root.zig");
     _ = @import("project_settings.zig");

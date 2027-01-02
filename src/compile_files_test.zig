@@ -68,26 +68,29 @@ const Whole = struct {
         };
     }
 
-    fn operations(whole: *const Whole, arena: std.mem.Allocator) ![]const u8 {
-        var text = std.ArrayList(u8).init(arena);
-        for (whole.registry, 0..) |*numbered, index| try text.writer().print("{s}\"{s}\":{d}", .{
-            if (index == 0) "{" else ",", numbered.name, numbered.value,
-        });
-        try text.append('}');
-        return text.items;
+    /// As `:operations` has them.
+    fn operations(whole: *const Whole, arena: std.mem.Allocator) ![]const facts.Fact {
+        const list = try arena.alloc(facts.Fact, whole.registry.len);
+        for (list, whole.registry) |*fact, numbered| {
+            fact.* = facts.numbered_fact(facts.place_none, numbered);
+        }
+        return list;
     }
 
     fn given(whole: *const Whole, arena: std.mem.Allocator) !files.Given {
         const own = try arena.dupe(facts.File, whole.read);
         for (own) |*file| file.facts = facts.facts_own(file.facts);
-        var project = std.ArrayList(u8).init(arena);
-        try files.project_text_write(whole.read, project.writer());
+        var plans = std.ArrayList(files.Plan).init(arena);
+        for (whole.read) |*file| {
+            const apart = try facts.plan_apart(arena, file.facts);
+            if (apart.len > 0) try plans.append(.{ .path = file.path, .facts = apart });
+        }
         return .{
             .files = own,
             .zig = whole.sample.zig,
             .operations = try whole.operations(arena),
             .options = "{\"body_max\":8192,\"folder\":\"examples/out/framework\"}",
-            .project = project.items,
+            .plans = plans.items,
         };
     }
 };
@@ -222,7 +225,21 @@ fn text_damaged(arena: std.mem.Allocator, prng: *PRNG, text: []const u8) ![]cons
     return list.items;
 }
 
-test "compile files: a damaged text is refused or written" {
+/// A list of facts damaged as a caller may have it: read back, as whoever
+/// saves it reads it. Null: it is none.
+fn list_damaged(
+    arena: std.mem.Allocator,
+    prng: *PRNG,
+    list: []const facts.Fact,
+) !?[]const facts.Fact {
+    const text = try take_test.list_text(arena, try take_test.damaged(arena, prng, list));
+    return facts.json_read(arena, &.{text}) catch |err| switch (err) {
+        error.FactsDamaged => null,
+        error.OutOfMemory => err,
+    };
+}
+
+test "compile files: damaged numbers, options and plans are refused or written" {
     var prng = PRNG.from_seed_testing();
     var bases_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer bases_state.deinit();
@@ -234,25 +251,82 @@ test "compile files: a damaged text is refused or written" {
         base.* = try whole.given(bases_arena);
     }
     var ends = std.EnumArray(std.meta.Tag(files.Made), u32).initFill(0);
-    for (0..600) |_| {
+    for (0..900) |_| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
 
         const arena = arena_state.allocator();
         var given = bases[prng.index(bases)];
-        const text = switch (prng.int_inclusive(u32, 2)) {
-            0 => &given.operations,
-            1 => &given.options,
-            2 => &given.project,
+        switch (prng.int_inclusive(u32, 3)) {
+            0 => {
+                const list = try list_damaged(arena, &prng, given.operations) orelse continue;
+                // As `save_file` lets them in.
+                for (list) |*fact| {
+                    if (fact.kind != .numbered) break;
+                } else given.operations = list;
+            },
+            1 => given.options = try text_damaged(arena, &prng, given.options),
+            2, 3 => |which| {
+                if (given.plans.len == 0) continue;
+                const plans = try arena.dupe(files.Plan, given.plans);
+                given.plans = plans;
+                const plan = &plans[prng.index(plans)];
+                if (which == 2) {
+                    plan.facts = try list_damaged(arena, &prng, plan.facts) orelse continue;
+                } else {
+                    // Another file's, and what it says of places is of that one.
+                    plan.facts = plans[prng.index(plans)].facts;
+                }
+            },
             else => unreachable,
-        };
-        text.* = try text_damaged(arena, &prng, text.*);
-        errdefer std.debug.print("of: {s}\n", .{text.*});
+        }
         ends.getPtr(try files.files_make(arena, &given)).* += 1;
     }
     try testing.expect(ends.get(.made) > 0);
     try testing.expect(ends.get(.input_damaged) > 0);
     try testing.expect(ends.get(.not_emittable) > 0);
+}
+
+test "compile files: a plan is put back where it was, and nowhere else" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+
+    const arena = arena_state.allocator();
+    var plans: u32 = 0;
+    for (samples) |sample| {
+        const whole = try Whole.of(arena, sample);
+        for (whole.read) |*file| {
+            const own = facts.facts_own(file.facts);
+            const apart = try facts.plan_apart(arena, file.facts);
+            try testing.expectEqualDeep(file.facts, try facts.plan_join(arena, own, apart));
+            if (apart.len == 0) continue;
+            plans += 1;
+            const moved = try arena.dupe(facts.Fact, apart);
+            // Its function is 0, an annotation, or is past the file's own.
+            for ([_]i64{ 0, @intCast(own.len), std.math.maxInt(u32) }) |number| {
+                moved[0].number = number;
+                try testing.expectError(
+                    error.FactsDamaged,
+                    facts.plan_join(arena, own, moved),
+                );
+            }
+        }
+    }
+    try testing.expect(plans > 0);
+
+    // The numbers, in their order, whatever order they are written in.
+    const list = try files.operations_read(arena, "{\"root\":0,\"b\":7,\"a\":2}");
+    try testing.expectEqual(3, list.len);
+    for (list, [_]facts.Numbered{
+        .{ .name = "root", .value = 0 },
+        .{ .name = "a", .value = 2 },
+        .{ .name = "b", .value = 7 },
+    }) |*fact, numbered| try testing.expectEqualDeep(numbered, facts.numbered_of(fact));
+    for ([_][]const u8{
+        "",            "[]",            "{\"a\":1",   "{\"a\":\"1\"}",
+        "{\"\":1}",    "{\"a\":65536}", "{\"a\":-1}", "{\"a\":1,\"a\":2}",
+        "{\"a\":1.5}",
+    }) |text| try testing.expectError(error.InputDamaged, files.operations_read(arena, text));
 }
 
 // =====================================================================

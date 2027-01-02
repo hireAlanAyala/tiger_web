@@ -6,7 +6,9 @@
 //!
 //! The file is parsed by the language's own parser (`std.zig.Ast`), and
 //! every string of it is a literal, `"..."` and `\\` alike, wherever it
-//! stands. A file that does not parse is not read (`Failure.syntax`).
+//! stands but in a `test` block, which is in no program: of one only its
+//! imports are read. A file that does not parse is not read
+//! (`Failure.syntax`).
 //!
 //! Zig prints a value into text by a format, so a hole is a placeholder,
 //! `{s}`, of a string that is the format of a print (`print_of` lists the
@@ -235,6 +237,8 @@ pub const Reader = struct {
     /// Of each print, in their order (`formats_follow`).
     pieces: []Pieces = &.{},
     given: std.ArrayListUnmanaged(Given) = .{},
+    /// The file's `test` blocks, in its order.
+    tests: std.ArrayListUnmanaged(Span) = .{},
     /// The calls that run SQL.
     sql: std.ArrayListUnmanaged(Span) = .{},
     holes_named: u32 = 0,
@@ -255,13 +259,14 @@ pub const Reader = struct {
     }
 
     fn file_read(reader: *Reader) Error!void {
+        try reader.tests_read();
         try reader.strings_read();
         const tags = reader.tree.nodes.items(.tag);
         for (0..tags.len) |index| {
             const node: Node.Index = @intCast(index);
             var buffer: [1]Node.Index = undefined;
             if (reader.tree.fullCall(&buffer, node)) |call| {
-                try reader.call_read(node, call);
+                if (!reader.in_test(node)) try reader.call_read(node, call);
             } else switch (tags[node]) {
                 .builtin_call_two, .builtin_call_two_comma => try reader.builtin_read(node),
                 else => {},
@@ -328,13 +333,40 @@ pub const Reader = struct {
     // The strings
     // -----------------------------------------------------------------
 
+    fn tests_read(reader: *Reader) Error!void {
+        for (reader.tree.nodes.items(.tag), 0..) |tag, index| {
+            if (tag != .test_decl) continue;
+            try reader.tests.append(reader.arena, reader.span_of(@intCast(index)));
+        }
+    }
+
+    fn in_test(reader: *const Reader, node: Node.Index) bool {
+        const start = reader.token_span(reader.tree.firstToken(node)).start;
+        for (reader.tests.items) |block| {
+            if (start >= block.start and start < block.end) return true;
+        }
+        return false;
+    }
+
+    /// Whether the string is what an `@import` names.
+    fn imported(reader: *const Reader, node: Node.Index) bool {
+        const first = reader.tree.firstToken(node);
+        if (first < 2) return false;
+        return std.mem.eql(u8, reader.text_of(first - 2), "@import");
+    }
+
     fn strings_read(reader: *Reader) Error!void {
         for (reader.tree.nodes.items(.tag), 0..) |tag, index| {
             const node: Node.Index = @intCast(index);
+            switch (tag) {
+                .string_literal, .multiline_string_literal => {},
+                else => continue,
+            }
+            if (reader.in_test(node) and !reader.imported(node)) continue;
             const literal = switch (tag) {
                 .string_literal => try reader.string_read(node),
                 .multiline_string_literal => try reader.lines_read(node),
-                else => continue,
+                else => unreachable,
             };
             try reader.items.append(reader.arena, .{ .node = node, .literal = literal });
         }

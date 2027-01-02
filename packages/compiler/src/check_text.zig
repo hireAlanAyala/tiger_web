@@ -126,19 +126,21 @@ pub fn handle(ctx: Context, db: *t.Db) t.HandleResult {
     const pieces = step_of(&data, done, ctx.prefetched.pieces) orelse
         return .{ .status = .pieces_missing };
     var hasher = if (ctx.prefetched.hashing) |*row|
-        limits.hash_resume(row.state.bytes[0..32], @as(u64, done) * limits.piece_bytes)
+        limits.hash_resume(row.state.bytes, @as(u64, done) * limits.piece_bytes)
     else
         std.crypto.hash.sha2.Sha256.init(.{});
     for (pieces) |*piece| hasher.update(piece.part_bytes.bytes);
 
     if (!last) {
-        const state = limits.hash_state(&hasher);
+        var state: [limits.hash_state_max]u8 = undefined;
         db.execute(
             "INSERT INTO hashing (build, text_hash, pieces_done, state) SELECT build, " ++
                 "?2, ?3, ?4 FROM builds WHERE id = ?1 AND sealed = 0",
             .{
-                ctx.id,                        data.text_hash,
-                done + limits.hash_step_parts, t.Blob{ .bytes = &state },
+                ctx.id,
+                data.text_hash,
+                done + limits.hash_step_parts,
+                t.Blob{ .bytes = limits.hash_state(&hasher, &state) },
             },
             .{ .rows = 1 },
         );

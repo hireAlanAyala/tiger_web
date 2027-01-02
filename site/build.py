@@ -64,7 +64,7 @@ ESSAYS = [("Correctness", ['essays/does-it-work.md', 'essays/prod-is-untested.md
           ("Philosophy", ['essays/the-linux-way.md', 'essays/primitives.md', 'essays/responsibility.md', 'essays/agents-should-decide-less.md', 'essays/your-software-is-guessing.md'])]
 ESSAYS_PAGE = "essays.md"
 GROUPS = [("Fast track", ['01-why-kissly.md', '02-actions.md', 'the-page.md', '03-constraints.md', '04-any-language.md', '05-a-bug-played-back.md', '06-fast-and-checked.md', '07-what-kissly-promises.md']),
-          ("Deep dive", ['08-software-that-cant-fail.md', '09-testing.md', '10-workers.md', 'small-workers.md', '11-crons.md', '12-limits.md', '13-dev-tools-and-the-cli.md', '14-credits.md']),
+          ("Deep dive", ['08-software-that-cant-fail.md', '09-testing.md', '10-workers.md', 'small-workers.md', '11-crons.md', 'the-database.md', '12-limits.md', '13-dev-tools-and-the-cli.md', '14-credits.md']),
           ("Recipes", ['recipes/one-source-of-truth.md', 'recipes/chaining-actions.md', 'recipes/ask-dont-trust.md', 'recipes/keep-old-promises.md']),
           ("Essays", [ESSAYS_PAGE] + [f for _, fs in ESSAYS for f in fs]),
           # Written from the code, not by hand: see the top of this file.
@@ -73,7 +73,7 @@ SECTIONS = [f for _, fs in GROUPS for f in fs]
 # The pages that show no code of one language: the same in every language, so
 # kept once, at /docs/<page>. The build refuses a page on the wrong side.
 # Moving a page over the line moves its address: redirect the old one.
-SHARED = {'01-why-kissly.md', '04-any-language.md', '06-fast-and-checked.md', '07-what-kissly-promises.md', '14-credits.md',
+SHARED = {'01-why-kissly.md', '04-any-language.md', '06-fast-and-checked.md', '07-what-kissly-promises.md', 'the-database.md', '14-credits.md',
           ESSAYS_PAGE, *[f for _, fs in ESSAYS for f in fs], *dict(GROUPS)["Reference"]}
 
 def section_id(f):

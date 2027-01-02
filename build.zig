@@ -3749,11 +3749,12 @@ fn build_ci(
     const CIMode = enum {
         smoke, // Fast-fail: fmt + compile-check + scripts --help. Mirrors TB.
         @"test", // Main test suite: scan, unit tests, sim tests, fuzz smoke.
-        // `test` in three parts of about as long, each for a machine of
-        // its own in CI. Each step of `test` is in one of the three.
+        // `test` in four parts of about as long, each for a machine of
+        // its own in CI. Each step of `test` is in one of the four.
         @"test-unit", // The scan and what is generated, unit tests.
         @"test-sim", // The simulations, adapter tests, fuzz smoke, bench.
-        @"test-compile", // Every project built two ways, and packages/compiler run.
+        @"test-compile", // Every project built two ways.
+        @"test-compile-app", // packages/compiler run, and as the second way.
         fuzz, // Fuzz smoke + commit-SHA seeded fuzz run.
         clients, // Example project tests (adapter + integration), the browser engine.
         // `clients` without test-project, which CI divides over machines
@@ -3770,7 +3771,8 @@ fn build_ci(
     const mode: CIMode = if (b.args) |args| mode: {
         if (args.len != 1) {
             const usage = "ci: expected 1 argument " ++
-                "(smoke|test|test-unit|test-sim|test-compile|fuzz|clients|examples|scan)";
+                "(smoke|test|test-unit|test-sim|test-compile|test-compile-app|fuzz|clients|" ++
+                "examples|scan)";
             step_ci.dependOn(&b.addFail(usage).step);
             return;
         }
@@ -3808,6 +3810,7 @@ fn build_ci(
     const test_unit = default or mode == .@"test" or mode == .@"test-unit";
     const test_sim = default or mode == .@"test" or mode == .@"test-sim";
     const test_compile = default or mode == .@"test" or mode == .@"test-compile";
+    const test_compile_app = default or mode == .@"test" or mode == .@"test-compile-app";
 
     if (test_unit or mode == .scan) {
         // Scan annotations — regenerate what the scanner writes for the
@@ -3940,13 +3943,18 @@ fn build_ci(
     if (test_compile) {
         // Every project built two ways (`build_compile_compare`). Once: the
         // files a build writes are the same on every processor, so CI's job
-        // on arm64 has no such part.
-        build_ci_step(b, step_ci, &.{"test-compile"});
+        // on arm64 has no such part. `--release`: some thousand builds are
+        // made here, one of a thousand actions takes many times as
+        // long with a debug CLI, and this is the CLI that is handed out.
+        build_ci_step(b, step_ci, &.{ "--release", "test-compile" });
+    }
+
+    if (test_compile_app) {
         // The application that is to be the second of the two ways, by its
         // own check and by the orchestrator.
-        build_ci_step(b, step_ci, &.{"test-compiler-app"});
+        build_ci_step(b, step_ci, &.{ "--release", "test-compiler-app" });
         // And as the second way: it is built by then, and is not again.
-        build_ci_step(b, step_ci, &.{ "test-compile", "--", "--second=app" });
+        build_ci_step(b, step_ci, &.{ "--release", "test-compile", "--", "--second=app" });
     }
 
     if (test_sim) {

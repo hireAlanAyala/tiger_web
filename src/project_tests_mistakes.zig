@@ -656,3 +656,30 @@ test "scaffolded project: ordinary words that are also the SDK's, SQL's or Zig's
     try std.testing.expect(std.mem.startsWith(u8, stale.stderr, "error[server_stale]: " ++
         "framework/bin/server is not the build of the files beside it\n"));
 }
+
+test "scaffolded project: a cache that is named by a relative path is said before a build" {
+    const shell = try Shell.create(std.testing.allocator);
+    defer shell.destroy();
+
+    const project = try project_tests.project_scaffold(shell);
+    defer std.fs.cwd().deleteTree(project) catch {};
+
+    try shell.pushd(project);
+    defer shell.popd();
+
+    try shell.env.put("KISSLY_ZIG", zig_exe);
+    try shell.env.put("KISSLY_CACHE", "cache");
+    // `--timeout`: a `dev` that took it would go on for ever.
+    inline for (.{ "build", "dev --port=0 --timeout=1", "check" }) |command| {
+        const ended = try shell.exec_raw("{cli} " ++ command, .{ .cli = cli_exe });
+        errdefer std.debug.print("{s}:\n{s}{s}\n", .{ command, ended.stdout, ended.stderr });
+        try std.testing.expectEqual(std.process.Child.Term{ .Exited = 1 }, ended.term);
+        // That and nothing more: no stack of the program.
+        try std.testing.expect(std.mem.startsWith(u8, ended.stderr, "error[path_relative]: "));
+        try std.testing.expectEqual(4, std.mem.count(u8, ended.stderr, "\n"));
+    }
+    try std.testing.expectError(error.FileNotFound, std.fs.cwd().access(
+        try shell.fmt("{s}/cache", .{project}),
+        .{},
+    ));
+}

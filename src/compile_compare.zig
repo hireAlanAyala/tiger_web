@@ -365,6 +365,10 @@ const SeriesCounts = struct {
     /// How many builds had each.
     known: std.EnumArray(FaultKnown, u32) = .initFill(0),
     app: SeriesAppCounts = .{},
+    /// The series that took longest: one is never shared between processors,
+    /// so the whole run is no shorter than it.
+    longest: []const u8 = "",
+    longest_ms: u64 = 0,
 };
 
 /// And of the application, when it is the second way.
@@ -1151,6 +1155,9 @@ const Run = struct {
             counts.cuts,    counts.cuts_early, counts.refused_changed,
             counts.refused,
         });
+        try writer.print("  the longest series: {s}, {d} s\n", .{
+            counts.longest, counts.longest_ms / std.time.ms_per_s,
+        });
         if (run.app != null) try writer.print(
             "  both generated files made by the application: {d} ({d} files sent to it, {d} it " ++
                 "had read)\n" ++
@@ -1248,6 +1255,9 @@ const Run = struct {
         var series_state = try SeriesState.init(run, arena, name, series, seed, app);
         defer series_state.folder.close();
 
+        var timer = try std.time.Timer.start();
+        defer run.series_time_add(series.sample, timer.read() / std.time.ns_per_ms);
+
         for (0..builds) |index| {
             var arena_state = std.heap.ArenaAllocator.init(run.gpa);
             defer arena_state.deinit();
@@ -1266,6 +1276,15 @@ const Run = struct {
         // One series alone: who asked for it reads what was done.
         if (run.cli_args.seed == null) return;
         try std.io.getStdOut().writer().writeAll(series_state.edits.said.items);
+    }
+
+    fn series_time_add(run: *Run, sample: []const u8, time_ms: u64) void {
+        run.mutex.lock();
+        defer run.mutex.unlock();
+
+        if (run.series.longest.len > 0 and time_ms <= run.series.longest_ms) return;
+        run.series.longest = sample;
+        run.series.longest_ms = time_ms;
     }
 
     fn series_difference_print(

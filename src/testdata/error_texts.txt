@@ -1692,6 +1692,11 @@ error[trial_unread]: {s}: whether this database is a trial could not be read
 
 # src/toolchain.zig
 
+error[path_relative]: {s} is not a whole path, from `/`
+  = cause: it is `{s}`
+  = why: a command works from the project's folder, wherever it is typed, so this may name another folder than you mean
+  = help: write it from `/`: {s}="$PWD/{s}" names the one in the folder you are in
+
 error[compiler_download]: the compiler that builds your server could not be downloaded
   = cause: the warnings above, one for each place it is taken from
   = why: a project is compiled with Zig {s}, once downloaded for all of them

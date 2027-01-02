@@ -96,12 +96,14 @@ const Said = enum {
     nobody,
 };
 
-/// Whether the scanner reads this call's SQL where it stands: a string that
-/// begins as SQL, and not text that begins in a constant or on a line of its
-/// own.
+/// Whether the scanner reads this call's SQL where it stands: its first
+/// string begins as SQL, and is no text that begins in a constant or on a
+/// line of its own. One that goes on with another it does not read.
 fn string_read(code: []const u8, call: *const Call) bool {
-    const first = scanner.sql_first_keyword(call.sql) orelse return false;
-    return code[call.argument.start] == '"' and scanner.is_sql_keyword(first);
+    if (code[call.argument.start] != '"') return false;
+    var strings = scanner.SqlStringIterator.init(code, call.argument, '"');
+    const first = strings.next() orelse return false;
+    return Span.of(code, first).start == call.argument.start + 1;
 }
 
 fn call_check(
@@ -248,6 +250,14 @@ test "native sql: a write in Zig replaces no rows, and is a write" {
 
         try refusals_expect("src/a.zig", source, &.{.{ .write_replace, replaces }});
     }
+    // Said of the whole, when its first string does not begin as SQL: the
+    // scanner says nothing of the second.
+    const joined = "\"\" ++ \"SELECT 1\"";
+    try refusals_expect("src/a.zig", head ++ joined ++ tail, &.{
+        .{ .handle_sql_not_write, joined },
+    });
+    const write = "\"INSERT INTO a \" ++\n        \"SELECT id FROM b\"";
+    try refusals_expect("src/a.zig", head ++ write ++ tail, &.{});
     // The handle's own name for its database.
     const named = "// [handle] .a\npub fn handle(ctx: C, storage: *t.Db) t.HandleResult {\n" ++
         "    storage.execute(";

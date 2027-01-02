@@ -165,7 +165,14 @@ Counted also when small.
     said: naming the files says which sources are there, and the seal which of
     its three texts are not. (`saved_at_once.test`, `held_said.test`)
     Exposed by: a test that counts the requests of a build.
+29. A request that only its caller got wrong ended as a failure of the
+    application. What a body leaves out is written in the data its route gives
+    on, and a list given on as text has a stroke before each quote: a body just
+    under 16,384 bytes was data over it. The two routes count it now, and
+    decline. (`limits.zig`, "data: as long as a body may be")
+    Exposed by: `kissly check`'s random requests, in two runs of code broken on
+    purpose elsewhere. The same seed had not met it in the code as it was.
 
-`kissly check`'s 6,400 random requests found nothing, and running it by hand
-(a file of 35,200 bytes in three pieces, and one of 128,000 with 198,186 bytes
-of facts) found nothing either.
+Until the 29th, `kissly check`'s 6,400 random requests had found nothing.
+Running it by hand (a file of 35,200 bytes in three pieces, and one of 128,000
+with 198,186 bytes of facts) found nothing either.

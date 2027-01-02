@@ -1,138 +1,136 @@
-test: a text that is not what it is to be makes no file, and seals nothing
+test: a plan or an option that is not what it is to be makes no file, and seals nothing
 
-kissly POST /builds/$build {"files": 2, "zig": 2}
+kissly POST /builds/$build {"files": 2, "zig": 2, "plans": 1}
     -> start_build ok
-kissly POST /builds/$build/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"]]}
+kissly POST /builds/$build/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "693bb7ddc53a479878ca4fa3b5d66e91"]]}
     -> name_files ok
-kissly POST /builds/$build/pieces {"text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "part": 0, "parts": 1, "bytes": 13, "text": "Y29uc3QgYSA9IDE7Cg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/pieces {"text_hash": "83f6ad638d897015a0a884539277d9b8", "part": 0, "parts": 1, "bytes": 13, "text": "Y29uc3QgYSA9IDI7Cg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "83f6ad638d897015a0a884539277d9b8", "bytes": 13, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/pieces {"text_hash": "caa3cb0b76be9571bf0048a62f21f04f", "part": 0, "parts": 1, "bytes": 501, "text": "W1swLDEsMSwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsxLDMsMSwwLDEsMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsyLDIsMSwxLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJnZXQiLCIvb3JkZXJzLzppZCJdLFszLDEsMiwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs0LDMsMiwwLDEsMywwLDMsMiwyLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs1LDEzLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzYsNSwyLDEsMyw1LDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbNyw2LDIsMSwwLDYsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzgsOCwyLDEsMCw2LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl0sWzksOCwyLDEsMCw0LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d"}
-    -> put_piece ok
-kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "caa3cb0b76be9571bf0048a62f21f04f", "facts_parts": 1, "facts_bytes": 501, "facts_hash": "aa6633cd2cb108aa65706634c1105651"}
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "caa3cb0b76be9571bf0048a62f21f04f", "facts_parts": 1, "facts_bytes": 501, "facts_hash": "aa6633cd2cb108aa65706634c1105651", "source": "Y29uc3QgYSA9IDE7Cg==", "facts": "W1swLDEsMSwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsxLDMsMSwwLDEsMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsyLDIsMSwxLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJnZXQiLCIvb3JkZXJzLzppZCJdLFszLDEsMiwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs0LDMsMiwwLDEsMywwLDMsMiwyLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs1LDEzLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzYsNSwyLDEsMyw1LDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbNyw2LDIsMSwwLDYsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzgsOCwyLDEsMCw2LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl0sWzksOCwyLDEsMCw0LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d"}
     -> save_file ok
-kissly POST /builds/$build/pieces {"text_hash": "d86e0d6f2cb881c0ce86832b8d8dba06", "part": 0, "parts": 1, "bytes": 323, "text": "W1swLDEsMywxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJoYW5kbGUiLCIiXSxbMSwzLDMsMCwxLDAsMCwzLDIsMiwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzIsMzQsMywyLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMyw3LDMsMCwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwibm90X2ZvdW5kIiwiIl0sWzQsNywzLDAsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIm9rIiwiIl0sWzUsMSw0LDEsMCxudWxsLDAsMywxLDAsImdldF9vcmRlciIsInJlbmRlciIsIiJdLFs2LDMsNCwwLDEsNSwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXV0="}
-    -> put_piece ok
-kissly POST /builds/$build/files {"path": "src/b.zig", "text_hash": "83f6ad638d897015a0a884539277d9b8", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "d86e0d6f2cb881c0ce86832b8d8dba06", "facts_parts": 1, "facts_bytes": 323, "facts_hash": "c842f371bbb15239af3207b1f4722df1"}
+kissly POST /builds/$build/files {"path": "src/b.zig", "text_hash": "83f6ad638d897015a0a884539277d9b8", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "d86e0d6f2cb881c0ce86832b8d8dba06", "facts_parts": 1, "facts_bytes": 323, "facts_hash": "c842f371bbb15239af3207b1f4722df1", "source": "Y29uc3QgYSA9IDI7Cg==", "facts": "W1swLDEsMywxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJoYW5kbGUiLCIiXSxbMSwzLDMsMCwxLDAsMCwzLDIsMiwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzIsMzQsMywyLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMyw3LDMsMCwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwibm90X2ZvdW5kIiwiIl0sWzQsNywzLDAsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIm9rIiwiIl0sWzUsMSw0LDEsMCxudWxsLDAsMywxLDAsImdldF9vcmRlciIsInJlbmRlciIsIiJdLFs2LDMsNCwwLDEsNSwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXV0="}
     -> save_file ok
-kissly POST /builds/$build/pieces {"text_hash": "e213908439df2209e9931f9c6be69ee6", "part": 0, "parts": 1, "bytes": 24, "text": "eyJyb290IjowLCJnZXRfb3JkZXIiOjF9"}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "e213908439df2209e9931f9c6be69ee6", "bytes": 24, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/pieces {"text_hash": "d3e930dc9cf80a14cd731ebfad4bb45f", "part": 0, "parts": 1, "bytes": 38, "text": "eyJib2R5X21heCI6bnVsbCwiZm9sZGVyIjoiZnJhbWV3b3JrIn0="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "d3e930dc9cf80a14cd731ebfad4bb45f", "bytes": 38, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/pieces {"text_hash": "f1870dc0361c37ab09bdfe0ce647bcfe", "part": 0, "parts": 1, "bytes": 271, "text": "c3JjL2EuemlnCltbMTAsMzIsMiwxLDAsNCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTEsNSwyLDEsMywxMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzEyLDYsMiwxLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxNCw4LDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1dCg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "f1870dc0361c37ab09bdfe0ce647bcfe", "bytes": 271, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "44136fa355b3678a1146ad16f7e8649e", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "e3b0c44298fc1c149afbf4c8996fb924"}
+kissly POST /builds/$build/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file ok
+kissly POST /builds/$build/files {"path": ":plan/src/a.zig", "text_hash": "693bb7ddc53a479878ca4fa3b5d66e91", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "b300bf523138ed77440b44b0d1a6eb5a", "facts_parts": 1, "facts_bytes": 254, "facts_hash": "83d0af6ff7054ef61c825fd7b53cee77", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKODNkMGFmNmZmNzA1NGVmNjFjODI1ZmQ3YjUzY2VlNzc=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMiw2LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzMsMzMsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbNCw4LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0="}
+    -> save_file ok
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build inputs_missing
-kissly POST /builds/$build/seal {"operations": "E213908439DF2209E9931F9C6BE69EE6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
+kissly POST /builds/$build/seal {"options": "D3E930DC9CF80A14CD731EBFAD4BB45F"}
     -> seal_build malformed
-kissly POST /builds/$build/pieces {"text_hash": "a9e5c0ca1b09c8889b5e21ab091af075", "part": 0, "parts": 1, "bytes": 9, "text": "eyJyb290Ijow"}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "a9e5c0ca1b09c8889b5e21ab091af075", "bytes": 9, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "a9e5c0ca1b09c8889b5e21ab091af075", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
-    -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "e1eeb775d03db55a4fa9c2fbb9b2b80e", "part": 0, "parts": 1, "bytes": 8, "text": "WyJyb290Il0="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "e1eeb775d03db55a4fa9c2fbb9b2b80e", "bytes": 8, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e1eeb775d03db55a4fa9c2fbb9b2b80e", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
-    -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "646c9356e3c08851856938f660203bb9", "part": 0, "parts": 1, "bytes": 26, "text": "eyJyb290IjowLCJnZXRfb3JkZXIiOiIxIn0="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "646c9356e3c08851856938f660203bb9", "bytes": 26, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "646c9356e3c08851856938f660203bb9", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
-    -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "ad4b1474479932d51b3fc69242280136", "part": 0, "parts": 1, "bytes": 28, "text": "eyJyb290IjowLCJnZXRfb3JkZXIiOjcwMDAwfQ=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "ad4b1474479932d51b3fc69242280136", "bytes": 28, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "ad4b1474479932d51b3fc69242280136", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
-    -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "565db5ccde1b11457f6264da8c9f7d77", "part": 0, "parts": 1, "bytes": 19, "text": "eyJyb290IjowLCJyb290IjowfQ=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "565db5ccde1b11457f6264da8c9f7d77", "bytes": 19, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "565db5ccde1b11457f6264da8c9f7d77", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
-    -> seal_build input_damaged
 kissly POST /builds/$build/pieces {"text_hash": "440945af1c8f810367cbfeb104e28407", "part": 0, "parts": 1, "bytes": 17, "text": "eyJib2R5X21heCI6bnVsbH0="}
     -> put_piece ok
 kissly POST /builds/$build/texts {"text_hash": "440945af1c8f810367cbfeb104e28407", "bytes": 17, "parts": 1}
     -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "440945af1c8f810367cbfeb104e28407", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
+kissly POST /builds/$build/seal {"options": "440945af1c8f810367cbfeb104e28407"}
     -> seal_build input_damaged
 kissly POST /builds/$build/pieces {"text_hash": "cb2937fdb28a7508c4662d58ef1b8de8", "part": 0, "parts": 1, "bytes": 41, "text": "eyJib2R5X21heCI6bnVsbCwiZm9sZGVyIjoiLi4vZnJhbWV3b3JrIn0="}
     -> put_piece ok
 kissly POST /builds/$build/texts {"text_hash": "cb2937fdb28a7508c4662d58ef1b8de8", "bytes": 41, "parts": 1}
     -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "cb2937fdb28a7508c4662d58ef1b8de8", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
+kissly POST /builds/$build/seal {"options": "cb2937fdb28a7508c4662d58ef1b8de8"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "04bde832781be945ec81df259365a9ed", "part": 0, "parts": 1, "bytes": 270, "text": "c3JjL2EuemlnCltbMTAsMzIsMiwxLDAsNCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTEsNSwyLDEsMywxMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzEyLDYsMiwxLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxNCw4LDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d"}
+kissly POST /builds/$build/pieces {"text_hash": "735d5c9edeaa1e629a685f471df14c64", "part": 0, "parts": 1, "bytes": 12, "text": "eyJib2R5X21heCI6"}
     -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "04bde832781be945ec81df259365a9ed", "bytes": 270, "parts": 1}
+kissly POST /builds/$build/texts {"text_hash": "735d5c9edeaa1e629a685f471df14c64", "bytes": 12, "parts": 1}
     -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "04bde832781be945ec81df259365a9ed"}
+kissly POST /builds/$build/seal {"options": "735d5c9edeaa1e629a685f471df14c64"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "1cd077d25a148f539a27059194a43155", "part": 0, "parts": 1, "bytes": 271, "text": "c3JjL2MuemlnCltbMTAsMzIsMiwxLDAsNCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTEsNSwyLDEsMywxMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzEyLDYsMiwxLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxNCw4LDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1dCg=="}
+kissly POST /builds/$build/pieces {"text_hash": "d3e930dc9cf80a14cd731ebfad4bb45f", "part": 0, "parts": 1, "bytes": 38, "text": "eyJib2R5X21heCI6bnVsbCwiZm9sZGVyIjoiZnJhbWV3b3JrIn0="}
     -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "1cd077d25a148f539a27059194a43155", "bytes": 271, "parts": 1}
+kissly POST /builds/$build/texts {"text_hash": "d3e930dc9cf80a14cd731ebfad4bb45f", "bytes": 38, "parts": 1}
     -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "1cd077d25a148f539a27059194a43155"}
+kissly POST /builds/$b1 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b1/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/c.zig", "693bb7ddc53a479878ca4fa3b5d66e91"]]}
+    -> name_files ok
+kissly POST /builds/$b1/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b1/files {"path": ":plan/src/c.zig", "text_hash": "693bb7ddc53a479878ca4fa3b5d66e91", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "b300bf523138ed77440b44b0d1a6eb5a", "facts_parts": 1, "facts_bytes": 254, "facts_hash": "83d0af6ff7054ef61c825fd7b53cee77", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKODNkMGFmNmZmNzA1NGVmNjFjODI1ZmQ3YjUzY2VlNzc=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMiw2LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzMsMzMsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbNCw4LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0="}
+    -> save_file ok
+kissly POST /builds/$b1/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "5ea7d7391bedd827451ed264b8f43998", "part": 0, "parts": 1, "bytes": 542, "text": "c3JjL2EuemlnCltbMTAsMzIsMiwxLDAsNCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTEsNSwyLDEsMywxMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzEyLDYsMiwxLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxNCw4LDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1dCnNyYy9hLnppZwpbWzEwLDMyLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzExLDUsMiwxLDMsMTAsMCwzLDEsMSwiZ2V0X29yZGVyIiwic2VsZWN0IiwiU0VMRUNUIG5hbWUgRlJPTSBvcmRlcnMgV0hFUkUgaWQgPSA/MSJdLFsxMiw2LDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxMywzMywyLDEsMCwxMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTQsOCwyLDEsMCwxMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCJvcmRlciIsIiJdXQo="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "5ea7d7391bedd827451ed264b8f43998", "bytes": 542, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "5ea7d7391bedd827451ed264b8f43998"}
+kissly POST /builds/$b2 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b2/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "a68a14565bdd21910864ab7ca52e6379"]]}
+    -> name_files ok
+kissly POST /builds/$b2/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b2/files {"path": ":plan/src/a.zig", "text_hash": "a68a14565bdd21910864ab7ca52e6379", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "b300bf523138ed77440b44b0d1a6eb5a", "facts_parts": 1, "facts_bytes": 254, "facts_hash": "83d0af6ff7054ef61c825fd7b53cee77", "source": "NjMwNjQzNDM1YmFkNmM2NmNjOGIyMTM4YzU2Zjc0MGQKODNkMGFmNmZmNzA1NGVmNjFjODI1ZmQ3YjUzY2VlNzc=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMiw2LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzMsMzMsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbNCw4LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0="}
+    -> save_file ok
+kissly POST /builds/$b2/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "26a19f4ced6d24b4b8f1621e1299a29d", "part": 0, "parts": 1, "bytes": 13, "text": "c3JjL2EuemlnCltdCg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "26a19f4ced6d24b4b8f1621e1299a29d", "bytes": 13, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "26a19f4ced6d24b4b8f1621e1299a29d"}
+kissly POST /builds/$b3 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b3/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "8d258175fd71fb5ddaeb51c3c327f849"]]}
+    -> name_files ok
+kissly POST /builds/$b3/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b3/files {"path": ":plan/src/a.zig", "text_hash": "8d258175fd71fb5ddaeb51c3c327f849", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "aa1f8248c7f8a0b109727ef7c96a1103", "facts_parts": 1, "facts_bytes": 254, "facts_hash": "a9cc0fd3612555239e3dc61cc217a1f9", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKYTljYzBmZDM2MTI1NTUyMzllM2RjNjFjYzIxN2ExZjk=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMiw2LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzMsMzMsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbNCw4LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0="}
+    -> save_file ok
+kissly POST /builds/$b3/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "d09e3c5330aabeda893005c4c8da9c07", "part": 0, "parts": 1, "bytes": 10, "text": "c3JjL2EuemlnCg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "d09e3c5330aabeda893005c4c8da9c07", "bytes": 10, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "d09e3c5330aabeda893005c4c8da9c07"}
+kissly POST /builds/$b4 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b4/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "9f35b039f328c645818cad0c0420aa3a"]]}
+    -> name_files ok
+kissly POST /builds/$b4/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b4/files {"path": ":plan/src/a.zig", "text_hash": "9f35b039f328c645818cad0c0420aa3a", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "13a272bab6b4c9da8276614655d195ea", "facts_parts": 1, "facts_bytes": 255, "facts_hash": "c3c740943797570819295caf499e0d07", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKYzNjNzQwOTQzNzk3NTcwODE5Mjk1Y2FmNDk5ZTBkMDc=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsMTAsImdldF9vcmRlciIsIiIsIiJdLFsxLDUsMiwxLDMsMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzIsNiwyLDEsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFszLDMzLDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzQsOCwyLDEsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d"}
+    -> save_file ok
+kissly POST /builds/$b4/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "87a5f9104ae3e306fe117df977f119a2", "part": 0, "parts": 1, "bytes": 55, "text": "c3JjL2EuemlnCltbMTAsNywzLDAsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIm9rIiwiIl1dCg=="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "87a5f9104ae3e306fe117df977f119a2", "bytes": 55, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "87a5f9104ae3e306fe117df977f119a2"}
+kissly POST /builds/$b5 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b5/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "b38a159deb1c034b2184dc0a1b0aa738"]]}
+    -> name_files ok
+kissly POST /builds/$b5/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b5/files {"path": ":plan/src/a.zig", "text_hash": "b38a159deb1c034b2184dc0a1b0aa738", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "939d55fdf651599aa53acdf06e59ad7e", "facts_parts": 1, "facts_bytes": 255, "facts_hash": "0cb8effdad2b50db57a0e01f48bfc89a", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKMGNiOGVmZmRhZDJiNTBkYjU3YTBlMDFmNDhiZmM4OWE=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMTQsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzIsNiwyLDEsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFszLDMzLDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzQsOCwyLDEsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d"}
+    -> save_file ok
+kissly POST /builds/$b5/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "94c9b35360afe9b00202463f8a7c37a5", "part": 0, "parts": 1, "bytes": 276, "text": "c3JjL2EuemlnCltbMTAsMzIsMiwxLDAsNCwwLDE0LDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzExLDUsMiwxLDMsMTAsMCwxNCwxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMTIsNiwyLDEsMCwxMSwwLDE0LDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMTQsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTQsOCwyLDEsMCwxMSwwLDE0LDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0K"}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "94c9b35360afe9b00202463f8a7c37a5", "bytes": 276, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "94c9b35360afe9b00202463f8a7c37a5"}
+kissly POST /builds/$b6 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b6/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "b21b3a2bb51c846cb246a8109c5eb1f1"]]}
+    -> name_files ok
+kissly POST /builds/$b6/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b6/files {"path": ":plan/src/a.zig", "text_hash": "b21b3a2bb51c846cb246a8109c5eb1f1", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5", "facts_parts": 1, "facts_bytes": 2, "facts_hash": "e3b0c44298fc1c149afbf4c8996fb924", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKZTNiMGM0NDI5OGZjMWMxNDlhZmJmNGM4OTk2ZmI5MjQ=", "facts": "W10="}
+    -> save_file ok
+kissly POST /builds/$b6/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "202d263ea7a43d3a682df5082f37b593", "part": 0, "parts": 1, "bytes": 224, "text": "c3JjL2EuemlnCltbMTAsMzIsMiwxLDAsNCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTEsNSwyLDEsMywxMCwwLDMsMSwxLCJnZXRfb3JkZXIiLCJzZWxlY3QiLCJTRUxFQ1QgbmFtZSBGUk9NIG9yZGVycyBXSEVSRSBpZCA9ID8xIl0sWzEyLDYsMiwxLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDMzLDIsMSwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdXQo="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "202d263ea7a43d3a682df5082f37b593", "bytes": 224, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "202d263ea7a43d3a682df5082f37b593"}
+kissly POST /builds/$b7 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b7/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "0557eda8963f159f573236966d338c0c"]]}
+    -> name_files ok
+kissly POST /builds/$b7/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b7/files {"path": ":plan/src/a.zig", "text_hash": "0557eda8963f159f573236966d338c0c", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "f13d16fcb4e47c3ac09747f149117fc5", "facts_parts": 1, "facts_bytes": 250, "facts_hash": "67535b65da8ae67989c82a4fe3ffdd7f", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKNjc1MzViNjVkYThhZTY3OTg5YzgyYTRmZTNmZmRkN2Y=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwib3RoZXIiLCIiLCIiXSxbMSw1LDIsMSwzLDAsMCwzLDEsMSwiZ2V0X29yZGVyIiwic2VsZWN0IiwiU0VMRUNUIG5hbWUgRlJPTSBvcmRlcnMgV0hFUkUgaWQgPSA/MSJdLFsyLDYsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMywzMywyLDEsMCwxLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFs0LDgsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCJvcmRlciIsIiJdXQ=="}
+    -> save_file ok
+kissly POST /builds/$b7/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-kissly POST /builds/$build/pieces {"text_hash": "a20abb285cd8e194c65d0c39e9e8a67f", "part": 0, "parts": 1, "bytes": 605, "text": "c3JjL2EuemlnCltbMTAsMSwzLDEsMCxudWxsLDAsMywxLDAsImdldF9vcmRlciIsImhhbmRsZSIsIiJdLFsxMSwzLDMsMCwxLDEwLDAsMywyLDIsImdldF9vcmRlciIsImhhbmRsZSIsIiJdLFsxMiwzNCwzLDIsMCwxMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMTMsNywzLDAsMCwxMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCJub3RfZm91bmQiLCIiXSxbMTQsNywzLDAsMCwxMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCJvayIsIiJdLFsxNSwxLDQsMSwwLG51bGwsMCwzLDEsMCwiZ2V0X29yZGVyIiwicmVuZGVyIiwiIl0sWzE2LDMsNCwwLDEsMTUsMCwzLDIsMiwiZ2V0X29yZGVyIiwicmVuZGVyIiwiIl0sWzE3LDMyLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzE4LDUsMiwxLDMsMTcsMCwzLDEsMSwiZ2V0X29yZGVyIiwic2VsZWN0IiwiU0VMRUNUIG5hbWUgRlJPTSBvcmRlcnMgV0hFUkUgaWQgPSA/MSJdLFsxOSw2LDIsMSwwLDE4LDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsyMCwzMywyLDEsMCwxOCwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbMjEsOCwyLDEsMCwxOCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJvcmRlciIsIiJdXQo="}
-    -> put_piece ok
-kissly POST /builds/$build/texts {"text_hash": "a20abb285cd8e194c65d0c39e9e8a67f", "bytes": 605, "parts": 1}
-    -> check_text ok
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "a20abb285cd8e194c65d0c39e9e8a67f"}
+kissly POST /builds/$b8 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b8/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "66dd0521f2fa1b7b41168b0c91456651"], [":plan/src/a.zig", "88ee9df39cad79008474e85cb78411c8"]]}
+    -> name_files ok
+kissly POST /builds/$b8/files {"path": ":operations", "text_hash": "66dd0521f2fa1b7b41168b0c91456651", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "0e457df482592b04e868cfab15ca0247", "facts_parts": 1, "facts_bytes": 84, "facts_hash": "330ae04d4f929d92a77811d4464a73aa", "source": "MzMwYWUwNGQ0ZjkyOWQ5MmE3NzgxMWQ0NDY0YTczYWE=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl1d"}
+    -> save_file known
+kissly POST /builds/$b8/files {"path": ":plan/src/a.zig", "text_hash": "88ee9df39cad79008474e85cb78411c8", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "ed472bbc87d48e789040c7876923daf5", "facts_parts": 1, "facts_bytes": 128, "facts_hash": "dd65c430cba698f70f9bb498ff6d4dff", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKZGQ2NWM0MzBjYmE2OThmNzBmOWJiNDk4ZmY2ZDRkZmY=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXV0="}
+    -> save_file ok
+kissly POST /builds/$b8/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build input_damaged
-expect SELECT count(*), (SELECT count(*) FROM outputs), (SELECT sealed FROM builds) FROM named
-    -> 2, 0, 0
-kissly POST /builds/$build/seal {"operations": "e213908439df2209e9931f9c6be69ee6", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "f1870dc0361c37ab09bdfe0ce647bcfe"}
+kissly POST /builds/$b9 {"files": 2, "zig": 2, "plans": 1}
+    -> start_build ok
+kissly POST /builds/$b9/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], ["src/b.zig", "83f6ad638d897015a0a884539277d9b8"], [":operations", "bce7d4ce913dbc481d66c7143e280710"], [":plan/src/a.zig", "693bb7ddc53a479878ca4fa3b5d66e91"]]}
+    -> name_files ok
+kissly POST /builds/$b9/files {"path": ":operations", "text_hash": "bce7d4ce913dbc481d66c7143e280710", "bytes": 32, "parts": 1, "language": 0, "facts_text_hash": "9e28bda2395b265423ff78d153de6a25", "facts_parts": 1, "facts_bytes": 124, "facts_hash": "b407924c095e6fa2ddf1d567c48b3b10", "source": "YjQwNzkyNGMwOTVlNmZhMmRkZjFkNTY3YzQ4YjNiMTA=", "facts": "W1swLDE0LDAsMCwwLG51bGwsMCwwLDEsMCwiIiwicm9vdCIsIiJdLFsxLDE0LDAsMCwwLG51bGwsMCwwLDEsMSwiIiwiZ2V0X29yZGVyIiwiIl0sWzIsMTQsMCwwLDAsbnVsbCwwLDAsMSwxLCIiLCJvdGhlciIsIiJdXQ=="}
+    -> save_file ok
+kissly POST /builds/$b9/files {"path": ":plan/src/a.zig", "text_hash": "693bb7ddc53a479878ca4fa3b5d66e91", "bytes": 65, "parts": 1, "language": 0, "facts_text_hash": "b300bf523138ed77440b44b0d1a6eb5a", "facts_parts": 1, "facts_bytes": 254, "facts_hash": "83d0af6ff7054ef61c825fd7b53cee77", "source": "Yjc5YjE0YmQyNTg0ZGQ1MmIwZjBlZjA0MmEyYTRmMTAKODNkMGFmNmZmNzA1NGVmNjFjODI1ZmQ3YjUzY2VlNzc=", "facts": "W1swLDMyLDIsMSwwLG51bGwsMCwzLDEsNCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEsNSwyLDEsMywwLDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbMiw2LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzMsMzMsMiwxLDAsMSwwLDMsMSwwLCJnZXRfb3JkZXIiLCIiLCIiXSxbNCw4LDIsMSwwLDEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib3JkZXIiLCIiXV0="}
+    -> save_file known
+kissly POST /builds/$b9/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
+    -> seal_build not_emittable
+expect SELECT count(*), (SELECT count(*) FROM outputs), (SELECT max(sealed) FROM builds) FROM named WHERE path = ':options'
+    -> 0, 0, 0
+kissly POST /builds/$build/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build ok
+expect SELECT count(*), (SELECT count(*) FROM outputs), (SELECT max(sealed) FROM builds) FROM named WHERE path = ':options'
+    -> 1, 2, 1

@@ -40,7 +40,7 @@ pub const Request = t.RequestContext(Data);
 pub const Context = t.HandlerContext(Prefetch, Data, Status);
 
 /// Room to read a request's body in: twice the most a body is.
-const body_memory = 2 * 16_384;
+const body_memory = 2 * limits.body_bytes_max;
 
 // [route] .put_piece
 // match POST /builds/:id/pieces

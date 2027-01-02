@@ -10,16 +10,16 @@ kissly POST /builds/$older/texts {"text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10
     -> check_text ok
 kissly POST /builds/$older/pieces {"text_hash": "dba152f916d2e7be8804123f0bd582ce", "part": 0, "parts": 1, "bytes": 95, "text": "W1swLDEwLDMsMCwwLG51bGwsMCwzLDEsMCwiYWRkX3ZvdGUiLCJEYXRlIiwiIl0sWzEsMTAsMywwLDAsbnVsbCwwLDMsMSwwLCJhZGRfdm90ZSIsIk1hdGgiLCIiXV0="}
     -> put_piece ok
-kissly POST /builds/$older/seal {"operations": "0ea4905f23961ee330a3cb0163240c8c", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "e3b0c44298fc1c149afbf4c8996fb924"}
+kissly POST /builds/$older/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build made_by_other
 kissly POST /builds/$older/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "dba152f916d2e7be8804123f0bd582ce", "facts_parts": 1, "facts_bytes": 95, "facts_hash": "bb82126fe36c68bd209432a8432f8ee1"}
     -> save_file made_by_other
 kissly POST /builds/$newer {"files": 1, "zig": 2}
     -> start_build ok
-kissly POST /builds/$newer/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"]]}
+kissly POST /builds/$newer/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], [":operations", "b78d7ea226d8b1f2e4a7ffda8dd6ec08"]]}
     -> name_files ok
-    shows "ok 0"
-kissly POST /builds/$newer/seal {"operations": "0ea4905f23961ee330a3cb0163240c8c", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "e3b0c44298fc1c149afbf4c8996fb924"}
+    shows "ok 0+ 1"
+kissly POST /builds/$newer/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build files_missing
 kissly POST /builds/$newer/texts {"text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1}
     -> check_text known
@@ -29,10 +29,10 @@ kissly POST /builds/$newer/files {"path": "src/a.zig", "text_hash": "b79b14bd258
     -> save_file ok
 kissly POST /builds/$here {"files": 1, "zig": 1}
     -> start_build ok
-kissly POST /builds/$here/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"]]}
+kissly POST /builds/$here/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"], [":operations", "b78d7ea226d8b1f2e4a7ffda8dd6ec08"]]}
     -> name_files ok
-    shows "ok 0"
-kissly POST /builds/$here/seal {"operations": "0ea4905f23961ee330a3cb0163240c8c", "options": "d3e930dc9cf80a14cd731ebfad4bb45f", "project": "e3b0c44298fc1c149afbf4c8996fb924"}
+    shows "ok 0+ 1"
+kissly POST /builds/$here/seal {"options": "d3e930dc9cf80a14cd731ebfad4bb45f"}
     -> seal_build files_missing
 kissly POST /builds/$here/texts {"text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1}
     -> check_text known

@@ -1,0 +1,47 @@
+test: a file's long facts are saved part after part, and the last makes them the file's
+
+kissly POST /builds/$build {"files": 1, "zig": 2}
+    -> start_build ok
+kissly POST /builds/$build/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"]]}
+    -> name_files ok
+    shows "ok 0"
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "0610636e27435722ba0c7b76cb3b93e5", "facts_parts": 1, "facts_bytes": 354, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "facts": "W1szLDEsMiwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs0LDMsMiwwLDEsMywwLDMsMiwyLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs1LDEzLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzYsNSwyLDEsMyw1LDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbNyw2LDIsMSwwLDYsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzgsOCwyLDEsMCw2LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl0sWzksOCwyLDEsMCw0LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d", "facts_part": 1, "facts_last": false}
+    -> save_file part_missing
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "99dff27ed6fe756625083198ec0d63eb", "facts_parts": 1, "facts_bytes": 148, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "source": "Y29uc3QgYSA9IDE7Cg==", "facts": "W1swLDEsMSwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsxLDMsMSwwLDEsMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsyLDIsMSwxLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJnZXQiLCIvb3JkZXJzLzppZCJdXQ==", "facts_part": 0, "facts_last": false}
+    -> save_file more
+expect SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM facts), (SELECT count(*) FROM reading_parts)
+    -> 0, 3, 1
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "4ffd322a0c971b96ce83ca215ba46f1a", "facts_parts": 1, "facts_bytes": 335, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "facts": "W1sxMCwxLDMsMSwwLG51bGwsMCwzLDEsMCwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzExLDMsMywwLDEsMTAsMCwzLDIsMiwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzEyLDM0LDMsMiwwLDEwLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxMyw3LDMsMCwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm5vdF9mb3VuZCIsIiJdLFsxNCw3LDMsMCwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9rIiwiIl0sWzE1LDEsNCwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXSxbMTYsMyw0LDAsMSwxNSwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXV0=", "facts_part": 2, "facts_last": true}
+    -> save_file part_missing
+ann POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "99dff27ed6fe756625083198ec0d63eb", "facts_parts": 1, "facts_bytes": 148, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "source": "Y29uc3QgYSA9IDE7Cg==", "facts": "W1swLDEsMSwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsxLDMsMSwwLDEsMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsyLDIsMSwxLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJnZXQiLCIvb3JkZXJzLzppZCJdXQ==", "facts_part": 0, "facts_last": false}
+    -> save_file more
+expect SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM facts), (SELECT count(*) FROM reading_parts)
+    -> 0, 3, 1
+ann POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "0610636e27435722ba0c7b76cb3b93e5", "facts_parts": 1, "facts_bytes": 354, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "facts": "W1szLDEsMiwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs0LDMsMiwwLDEsMywwLDMsMiwyLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs1LDEzLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzYsNSwyLDEsMyw1LDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbNyw2LDIsMSwwLDYsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzgsOCwyLDEsMCw2LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl0sWzksOCwyLDEsMCw0LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl1d", "facts_part": 1, "facts_last": false}
+    -> save_file more
+expect SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM facts), (SELECT count(*) FROM reading_parts)
+    -> 0, 10, 2
+kissly POST /builds/$build/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"]]}
+    -> name_files ok
+    shows "ok 0+"
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "4ffd322a0c971b96ce83ca215ba46f1a", "facts_parts": 1, "facts_bytes": 335, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "facts": "W1sxMCwxLDMsMSwwLG51bGwsMCwzLDEsMCwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzExLDMsMywwLDEsMTAsMCwzLDIsMiwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzEyLDM0LDMsMiwwLDEwLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxMyw3LDMsMCwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm5vdF9mb3VuZCIsIiJdLFsxNCw3LDMsMCwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9rIiwiIl0sWzE1LDEsNCwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXSxbMTYsMyw0LDAsMSwxNSwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXV0=", "facts_part": 2, "facts_last": true}
+    -> save_file ok
+expect SELECT (SELECT count(*) FROM files), (SELECT count(*) FROM facts), (SELECT count(*) FROM reading_parts)
+    -> 1, 17, 2
+expect SELECT count(DISTINCT version), min(seq), max(seq), count(DISTINCT seq) FROM facts
+    -> 1, 0, 16, 17
+expect SELECT path, facts_hash = '193cb4254ee7473d9bf2c03462e29970', facts.version FROM files JOIN facts USING (version) WHERE seq = 0
+    -> src/a.zig, 1, 1
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "4ffd322a0c971b96ce83ca215ba46f1a", "facts_parts": 1, "facts_bytes": 335, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "facts": "W1sxMCwxLDMsMSwwLG51bGwsMCwzLDEsMCwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzExLDMsMywwLDEsMTAsMCwzLDIsMiwiZ2V0X29yZGVyIiwiaGFuZGxlIiwiIl0sWzEyLDM0LDMsMiwwLDEwLDAsMywxLDAsImdldF9vcmRlciIsIiIsIiJdLFsxMyw3LDMsMCwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm5vdF9mb3VuZCIsIiJdLFsxNCw3LDMsMCwwLDExLDAsMywxLDAsImdldF9vcmRlciIsIm9rIiwiIl0sWzE1LDEsNCwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXSxbMTYsMyw0LDAsMSwxNSwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyZW5kZXIiLCIiXV0=", "facts_part": 2, "facts_last": true}
+    -> save_file known
+kissly POST /builds/$build/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "99dff27ed6fe756625083198ec0d63eb", "facts_parts": 1, "facts_bytes": 148, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "source": "Y29uc3QgYSA9IDE7Cg==", "facts": "W1swLDEsMSwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsxLDMsMSwwLDEsMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsyLDIsMSwxLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJnZXQiLCIvb3JkZXJzLzppZCJdXQ==", "facts_part": 0, "facts_last": false}
+    -> save_file known
+kissly POST /builds/$build/names {"files": [["src/a.zig", "b79b14bd2584dd52b0f0ef042a2a4f10"]]}
+    -> name_files ok
+    shows "ok"
+kissly POST /builds/$other {"files": 1, "zig": 1}
+    -> start_build ok
+kissly POST /builds/$other/files {"path": "src/a.zig", "text_hash": "b79b14bd2584dd52b0f0ef042a2a4f10", "bytes": 13, "parts": 1, "language": 2, "facts_text_hash": "fec0b501cec98c0b215a0310528dc9a9", "facts_parts": 1, "facts_bytes": 835, "facts_hash": "193cb4254ee7473d9bf2c03462e29970", "facts": "W1swLDEsMSwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsxLDMsMSwwLDEsMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJyb3V0ZSIsIiJdLFsyLDIsMSwxLDAsMCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJnZXQiLCIvb3JkZXJzLzppZCJdLFszLDEsMiwxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs0LDMsMiwwLDEsMywwLDMsMiwyLCJnZXRfb3JkZXIiLCJwcmVmZXRjaCIsIiJdLFs1LDEzLDIsMSwwLDQsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzYsNSwyLDEsMyw1LDAsMywxLDEsImdldF9vcmRlciIsInNlbGVjdCIsIlNFTEVDVCBuYW1lIEZST00gb3JkZXJzIFdIRVJFIGlkID0gPzEiXSxbNyw2LDIsMSwwLDYsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzgsOCwyLDEsMCw2LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl0sWzksOCwyLDEsMCw0LDAsMywxLDAsImdldF9vcmRlciIsIm9yZGVyIiwiIl0sWzEwLDEsMywxLDAsbnVsbCwwLDMsMSwwLCJnZXRfb3JkZXIiLCJoYW5kbGUiLCIiXSxbMTEsMywzLDAsMSwxMCwwLDMsMiwyLCJnZXRfb3JkZXIiLCJoYW5kbGUiLCIiXSxbMTIsMzQsMywyLDAsMTAsMCwzLDEsMCwiZ2V0X29yZGVyIiwiIiwiIl0sWzEzLDcsMywwLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwibm90X2ZvdW5kIiwiIl0sWzE0LDcsMywwLDAsMTEsMCwzLDEsMCwiZ2V0X29yZGVyIiwib2siLCIiXSxbMTUsMSw0LDEsMCxudWxsLDAsMywxLDAsImdldF9vcmRlciIsInJlbmRlciIsIiJdLFsxNiwzLDQsMCwxLDE1LDAsMywyLDIsImdldF9vcmRlciIsInJlbmRlciIsIiJdXQ=="}
+    -> save_file ok
+expect SELECT count(*) FROM facts AS a JOIN facts AS b USING (seq, kind, lifecycle, how, flags, start, "end", line, number, action, name, text) WHERE a.version = 1 AND b.version = 2 AND a.under IS b.under
+    -> 17

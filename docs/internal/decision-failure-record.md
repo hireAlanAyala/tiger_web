@@ -596,8 +596,9 @@ session, over every call `--failures=calls` kept.
   beside it: one stateful handler makes most of its operation's calls
   differ, so past a few the list repeats one cause), the rest counted.
   Then `replayed N: S same, D different; skipped K`, a line per reason
-  skipped, and, on a difference, the two explanations and how to see
-  one alone.
+  skipped, a line that calls the server had no room to keep are not in
+  the file (it keeps no count of them: `docs/plans/todo.md`), and, on a
+  difference, the two explanations and how to see one alone.
 - **Exit code**, as the single replay's: 0 when every replayed CALL
   gave its recorded answer, 1 when one did not, 2 when refused (a
   reference or `--call` given, the handlers' process could not start

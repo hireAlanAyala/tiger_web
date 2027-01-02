@@ -60,6 +60,8 @@ pub const Name = enum {
     package_unnamed,
     memory_low,
     compiler_download,
+    /// A variable of the environment that names no whole path.
+    path_relative,
     /// Of our own tests' variables (`product.env_compile_with`).
     compile_with_unknown,
     compile_with_unbuilt,

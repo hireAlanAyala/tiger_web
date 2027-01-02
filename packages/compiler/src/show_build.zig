@@ -44,7 +44,8 @@ pub fn prefetch(ctx: Request, storage: *t.Storage) t.Queries(Prefetch) {
                 "JOIN named ON named.build = builds.build JOIN files " ++
                 "ON files.path = named.path AND files.text_hash = named.text_hash " ++
                 "AND files.made_by = builds.made_by AND files.zig = builds.zig " ++
-                "WHERE builds.id = ?1 AND builds.sealed = 1 ORDER BY named.path LIMIT 200",
+                "WHERE builds.id = ?1 AND builds.sealed = 1 " ++
+                "AND substr(named.path, 1, 1) <> ':' ORDER BY named.path LIMIT 200",
             .{ctx.id},
         ),
     };

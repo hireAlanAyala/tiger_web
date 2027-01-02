@@ -6,6 +6,28 @@ Breaking-change tracking: see GitHub issues labeled `breaking-change`.
 
 ### Safety And Performance
 
+- [#296](https://github.com/hireAlanAyala/kissly/pull/296)
+
+  Nothing you see changes: a test holds that what a build or the server writes is never taken by
+  `kissly dev` for a save, so that no build begins the next one.
+
+  Mended, in a project in Zig: SQL written as two texts joined with `++` is read as one statement,
+  so an `INSERT` whose second text begins with `SELECT` is no longer refused
+  (`handle_sql_not_write`). And a text such as `"a<b"` in a `test` block is no longer refused as
+  markup.
+
+  `KISSLY_CACHE` or `KISSLY_ZIG` with a path that does not begin with `/` is refused in plain words,
+  before a build begins (`path_relative`). It ended with the program's own stack.
+
+  `kissly replay --all` says that calls the server had no room to keep are not in the file. "skipped
+  0" read as if every call was there.
+
+  The guide says why there is so little error handling, and why every page is answered with 200
+  (`few-errors-to-handle.md`).
+
+  In our own repository, `gates.sh` runs `tidy` before all else, so a line too long is said in
+  seconds.
+
 - [#292](https://github.com/hireAlanAyala/kissly/pull/292)
 
   Inside the build, and nothing you see changes: in our own repository the builds of a project
